@@ -50,6 +50,8 @@ JSON routes send `Access-Control-Allow-Origin: *`. A bad form POST returns the H
 | `fw` | Firmware version, for example `tank-2026.12.05-fix2`. Optional |
 | `near_pct`, `valid_pct` | Percent of pings in the last batch rejected as too near (under 25 cm while the level sensor is dry) and accepted as valid. Optional, fix2 and later |
 | `link` | `1` when an alarm packet arrived in the last 20 seconds |
+| `heap`, `heap_max` | Free heap and largest free block, bytes. Optional, fix5 and later |
+| `fix5-safe` note | `/api/diag`, `/api/sweep` and `/api/sweep.csv` exist only in the fix3/fix4 test builds (commit 70f3ef7); fix5-safe does not have them |
 | `diag` | Only in the fix3 RMT diagnostic mode. Last ping: `{"mode":"rmt","n":12,"age_ms":800,"us":1298,"cm":22.3,"pulses":1,"rise_us":512}`. `mode` is `pulsein` if the RMT driver failed to start. Optional, fix3 and later |
 
 | `sweep` | Only in the fix4 gap-sweep mode: `{"step":"min","target_ms":0,"cycle":3,"n":4120}`. Optional, fix4 and later |
