@@ -482,6 +482,7 @@ inline String portalPage(bool tank, const Cfg& c, const char* hotspotIp, const c
   s += "t+='distance '+(j.cm<0?'--':j.cm+' cm')+'\\n';";
   s += "if(j.raw!=null)t+='raw '+(j.raw<0?'no echo':j.raw+' cm')+'\\n';";
   s += "if(j.diag&&j.diag.n)t+='ping #'+j.diag.n+' '+(j.diag.us?j.diag.us+' us = '+j.diag.cm+' cm':'no pulse')+', pulses '+j.diag.pulses+', rise '+(j.diag.rise_us==null?'--':j.diag.rise_us+' us')+' (all: /api/diag)\\n';";
+  s += "if(j.sweep)t+='sweep step '+j.sweep.step+' (gap '+(j.sweep.target_ms?j.sweep.target_ms+' ms':'min')+'), cycle '+j.sweep.cycle+', pings '+j.sweep.n+' (/api/sweep)\\n';";
   s += "if(j.trim!=null)t+='trim '+j.trim+' cm\\n';";
   s += "t+='level '+(j.pct<0?'--':j.pct+' %')+'\\n';";
   s += "if(j.lvl!=null)t+='level sensor '+j.lvl+'\\n';";

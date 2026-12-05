@@ -52,6 +52,21 @@ JSON routes send `Access-Control-Allow-Origin: *`. A bad form POST returns the H
 | `link` | `1` when an alarm packet arrived in the last 20 seconds |
 | `diag` | Only in the fix3 RMT diagnostic mode. Last ping: `{"mode":"rmt","n":12,"age_ms":800,"us":1298,"cm":22.3,"pulses":1,"rise_us":512}`. `mode` is `pulsein` if the RMT driver failed to start. Optional, fix3 and later |
 
+| `sweep` | Only in the fix4 gap-sweep mode: `{"step":"min","target_ms":0,"cycle":3,"n":4120}`. Optional, fix4 and later |
+
+### `GET /api/sweep` and `GET /api/sweep.csv`
+
+Read-only, fix4 and later (`TANK_RANGE_MODE=2`, console `MODE 2`). The sweep loops forever over trigger-to-trigger gaps: `min` (next trigger as soon as the echo is over: 4 ms quiet after the last edge, max 30 ms, plus 0.5 ms), 25, 30, 40, 50, 60, 80, 100, 150, 200, 500 ms (100 pings each), then `irr80` (250 pings at 80 ms with a board-temperature read and a 5 ms pause every 2 s, like the old firmware).
+
+`/api/sweep`: per step since boot: `n`, `gap_us_min/avg/max`, `rise_us_avg`, `hist` (`lt20`, `20_25`, `25_33`, `33_45`, `45_100`, `ge100`, `none`), `median_cm` (last 101 echoes), `multi` (pings with more than one HIGH pulse), `aborted`, `no_rise`; plus ring size `cap`, `psram`, `newest`/`oldest` seq, `cycle`, `cycle_ms`.
+
+`/api/sweep.csv?from=SEQ&max=N`: stored pings with seq >= SEQ (default all kept, max 3000 per call, up to 20000). Columns:
+`seq,t_ms,step,target_ms,gap_us,pre,first_us,cm,pulses,rise_us,fall_us,isr_edges,flags,runs,isr`.
+`runs` = RMT level runs like `H1304;L250`; `isr` = interrupt edges like `R12304;F13608` (us after TRIG low).
+`flags`: 1 RMT done, 2 RMT aborted at the next trigger, 4 RMT buffer full, 8 irr80 temp read + pause before this ping, 16 `first_us` from interrupt edges, 32 more edges than stored, 64 temp read inside the gap, 128 RMT arm error.
+
+While sweeping, the display uses only pings from steps with a gap of 100 ms or more: median of 3-5 valid pings (near gate applies) from the last 30 s, otherwise `cm` -1; fault after 60 s.
+
 ### `GET /api/diag`
 
 Read-only, fix3 and later. Last 24 diagnostic pings, newest first. One trigger (20 us) every 5 s; the RMT peripheral records every ECHO level run (1 us steps) until one level lasts 30 ms.

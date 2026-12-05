@@ -11,19 +11,29 @@
 #include "app_config.h"
 #include "ble_name.h"
 #include <esp_timer.h>
+#include <esp_rom_sys.h>
+#include <esp_heap_caps.h>
 #include <soc/gpio_reg.h>
 #include "aj_sr04m.h"       // vendored lib/aj_sr04m v0.3.0 (MIT, Cyril Brunet)
 #include "aj_sr04m_priv.h"  // raw RMT symbols for the diagnostic
 
 // Firmware version, shown in /api/status ("fw") and printed at boot.
-#define FW_VERSION "tank-2026.12.05-fix3-rmt-test"
+#define FW_VERSION "tank-2026.12.05-fix4-sweep"
 
-// Ranging mode at boot. 1 = RMT diagnostic: ONE ping every 5 s, every ECHO edge
-// captured by the RMT peripheral (vendored aj_sr04m), trigger->echo-rise time by
-// a GPIO interrupt, last 24 pings at GET /api/diag. 0 = normal pulseIn batches
-// (the fix2 behaviour). Console "DIAG 0" / "DIAG 1" switches until the next reboot.
-#ifndef TANK_RANGE_DIAG
-#define TANK_RANGE_DIAG 1
+// Ranging mode at boot (build flag TANK_RANGE_MODE):
+//   0 = normal pulseIn batches (the fix2 behaviour)
+//   1 = fix3 RMT diagnostic: ONE ping every 5 s, every ECHO edge captured by the
+//       RMT peripheral (vendored aj_sr04m), last 24 pings at GET /api/diag
+//   2 = fix4 gap sweep: pings as fast as the module allows, then fixed gaps
+//       25..500 ms and an "irr80" step, looping forever; GET /api/sweep(.csv)
+// Console "MODE 0" / "MODE 1" / "MODE 2" switches until the next reboot
+// ("DIAG 1" = MODE 1, "DIAG 0" = MODE 0 still work).
+#ifndef TANK_RANGE_MODE
+#ifdef TANK_RANGE_DIAG
+#define TANK_RANGE_MODE (TANK_RANGE_DIAG ? 1 : 0)
+#else
+#define TANK_RANGE_MODE 2
+#endif
 #endif
 
 // Raw ping debug lines (every ping). Off by default. Turn on at runtime with
@@ -86,8 +96,8 @@ static float nearVals[NEAR_N];
 static uint8_t nearRun = 0;
 // No accepted sample for FAULT_MS means the reading is invalid, not "last value".
 // Normal mode: 45 s (3 empty 15 s batches). Diagnostic mode: 60 s (12 pings).
-static bool rangeDiag = TANK_RANGE_DIAG;
-static uint32_t faultMs() { return rangeDiag ? 60000u : 45000u; }
+static volatile uint8_t rangeMode = TANK_RANGE_MODE;
+static uint32_t faultMs() { return rangeMode ? 60000u : 45000u; }
 static bool sensorFault = false;
 // Per-batch echo counters, for the log and /api/status (near_pct, valid_pct).
 static uint16_t batchTries = 0;
@@ -322,6 +332,64 @@ static void appendI32(String& s, int32_t v) {
   else s += String((long)v);
 }
 
+// ---- fix4 gap sweep state (see sweepTask) ----
+// Pings run in a FreeRTOS task (core 1, above loop()), so WiFi, HTTP and OTA keep
+// running. Steps loop forever: ASAP ("min": next trigger as soon as the previous
+// echo is over), then fixed trigger-to-trigger gaps, then "irr80": 80 ms gaps with
+// a board-temperature read plus a short pause every 2 s, like the old firmware.
+#ifndef SWEEP_PINGS_PER_STEP
+#define SWEEP_PINGS_PER_STEP 100
+#endif
+#ifndef SWEEP_IDLE_MS            // capture is over this long after the last edge
+#define SWEEP_IDLE_MS 4
+#endif
+#ifndef SWEEP_MAX_WIN_MS         // ASAP step: give up waiting for an echo after this
+#define SWEEP_MAX_WIN_MS 30
+#endif
+#ifndef SWEEP_GUARD_US           // ASAP step: pause between "echo over" and next trigger
+#define SWEEP_GUARD_US 500
+#endif
+#ifndef SWEEP_IRR_GAP_MS
+#define SWEEP_IRR_GAP_MS 80
+#endif
+#ifndef SWEEP_IRR_PINGS
+#define SWEEP_IRR_PINGS 250
+#endif
+#ifndef SWEEP_IRR_EVERY_MS
+#define SWEEP_IRR_EVERY_MS 2000
+#endif
+#ifndef SWEEP_IRR_EXTRA_MS       // extra pause after the temperature read in irr80
+#define SWEEP_IRR_EXTRA_MS 5
+#endif
+#ifndef SWEEP_DISPLAY_MIN_GAP_MS // only pings from steps with at least this gap feed the display
+#define SWEEP_DISPLAY_MIN_GAP_MS 100
+#endif
+#ifndef SWEEP_REC_INTERNAL       // ring size in internal RAM (shrunk if the heap is short)
+#define SWEEP_REC_INTERNAL 2000
+#endif
+#ifndef SWEEP_REC_PSRAM          // ring size when the board has PSRAM
+#define SWEEP_REC_PSRAM 40000
+#endif
+struct SweepStep {
+  uint16_t gapMs;   // 0 = ASAP
+  uint16_t pings;
+  uint8_t irregular;
+  const char* name;
+};
+static const SweepStep SWEEP_STEPS[] = {
+    {0, SWEEP_PINGS_PER_STEP, 0, "min"},    {25, SWEEP_PINGS_PER_STEP, 0, "25"},
+    {30, SWEEP_PINGS_PER_STEP, 0, "30"},    {40, SWEEP_PINGS_PER_STEP, 0, "40"},
+    {50, SWEEP_PINGS_PER_STEP, 0, "50"},    {60, SWEEP_PINGS_PER_STEP, 0, "60"},
+    {80, SWEEP_PINGS_PER_STEP, 0, "80"},    {100, SWEEP_PINGS_PER_STEP, 0, "100"},
+    {150, SWEEP_PINGS_PER_STEP, 0, "150"},  {200, SWEEP_PINGS_PER_STEP, 0, "200"},
+    {500, SWEEP_PINGS_PER_STEP, 0, "500"},  {SWEEP_IRR_GAP_MS, SWEEP_IRR_PINGS, 1, "irr80"},
+};
+static const int SWEEP_NSTEPS = sizeof(SWEEP_STEPS) / sizeof(SWEEP_STEPS[0]);
+static volatile uint8_t sweepStepIdx = 0;
+static volatile uint32_t sweepSeq = 0;
+static volatile uint32_t sweepCycle = 0;
+static volatile bool sweepPause = false;  // set while an OTA upload runs
+
 static String statusJson() {
   chosenIps();
   const float cm = smoothCm;
@@ -350,7 +418,16 @@ static String statusJson() {
   s += String((unsigned)lastNearPct);
   s += ",\"valid_pct\":";
   s += String((unsigned)lastValidPct);
-  if (rangeDiag) {
+  if (rangeMode == 2) {
+    // Optional, new in fix4: where the sweep is. Full data: GET /api/sweep(.csv).
+    s += ",\"sweep\":{\"step\":\"";
+    s += SWEEP_STEPS[sweepStepIdx].name;
+    s += "\",\"target_ms\":" + String((unsigned)SWEEP_STEPS[sweepStepIdx].gapMs);
+    s += ",\"cycle\":" + String((unsigned long)sweepCycle);
+    s += ",\"n\":" + String((unsigned long)sweepSeq);
+    s += "}";
+  }
+  if (rangeMode == 1) {
     // Optional, new in fix3: last diagnostic ping. Full list: GET /api/diag.
     const DiagPing* d = diagLast();
     s += ",\"diag\":{\"mode\":\"";
@@ -438,7 +515,11 @@ static bool calibrateFrom(float emptyCm, float fullCm, float nowPct, char* err, 
     return false;
   }
   float measured = 0;
-  if (!captureLevel(&measured, err, errN)) return false;
+  sweepPause = true;  // fix4: the sweep task must not ping during calibration
+  vTaskDelay(pdMS_TO_TICKS(60));
+  const bool got = captureLevel(&measured, err, errN);
+  sweepPause = false;
+  if (!got) return false;
   const float span = emptyCm - fullCm;
   const float expected = emptyCm - (nowPct / 100.0f) * span;
   const float offset = measured - expected;
@@ -550,9 +631,11 @@ static void handleUpdateUpload() {
   HTTPUpload& up = server.upload();
   if (up.status == UPLOAD_FILE_START) {
     otaOk = false;
+    sweepPause = true;  // fix4: no pinging while the new image is written
     LOG("update %s\n", up.filename.c_str());
     if (!Update.begin(UPDATE_SIZE_UNKNOWN)) {
       LOG("update begin %s\n", Update.errorString());
+      sweepPause = false;
       return;
     }
     otaOk = true;
@@ -561,13 +644,16 @@ static void handleUpdateUpload() {
     if (Update.write(up.buf, up.currentSize) != up.currentSize) {
       otaOk = false;
       Update.abort();
+      sweepPause = false;
     }
   } else if (up.status == UPLOAD_FILE_END) {
     if (!otaOk) return;
     otaOk = Update.end(true);
+    if (!otaOk) sweepPause = false;
   } else if (up.status == UPLOAD_FILE_ABORTED) {
     Update.abort();
     otaOk = false;
+    sweepPause = false;
   }
 }
 
@@ -636,6 +722,8 @@ static String wifiListJson(bool start) {
 }
 
 static String diagJson();
+static String sweepJson();
+static void handleSweepCsv();
 
 static void startHttp() {
   server.on("/", HTTP_GET, []() {
@@ -649,6 +737,10 @@ static void startHttp() {
   server.on("/api/diag", HTTP_GET, []() {  // fix3: read-only per-ping RMT data
     server.send(200, "application/json", diagJson());
   });
+  server.on("/api/sweep", HTTP_GET, []() {  // fix4: read-only sweep summary
+    server.send(200, "application/json", sweepJson());
+  });
+  server.on("/api/sweep.csv", HTTP_GET, handleSweepCsv);  // fix4: read-only per-ping CSV
   server.on("/api/wifi", HTTP_GET, []() {
     server.send(200, "application/json", wifiListJson(server.hasArg("start")));
   });
@@ -803,6 +895,8 @@ static volatile uint8_t isrN = 0;
 static volatile uint8_t isrCount = 0;
 static volatile int64_t isrT[DIAG_ISR_MAX];
 static volatile uint8_t isrL[DIAG_ISR_MAX];
+static volatile int64_t isrLastT = 0;  // last edge, any count (fix4 sweep "echo over" test)
+static volatile uint8_t isrLastL = 0;
 
 static void IRAM_ATTR echoIsr() {
   if (!isrArmed) return;
@@ -815,6 +909,8 @@ static void IRAM_ATTR echoIsr() {
     isrN = n + 1;
   }
   if (isrCount < 255) isrCount = isrCount + 1;
+  isrLastT = t;
+  isrLastL = lvl;
 }
 
 static_assert(CONFIG_AJ_SR04M_TRIGGER_PIN == PIN_TRIG, "aj_sr04m TRIG pin must match config.h");
@@ -825,7 +921,6 @@ static void startSr04() {
   if (e == ESP_OK) sr04 = aj_sr04m_get_handle(0);
   if (sr04) LOG("aj_sr04m v0.3.0 RMT capture ready (TRIG %d ECHO %d, trig %d us)\n", PIN_TRIG, PIN_ECHO, AJ_SR04M_MODE1_TRIGGER_US);
   else LOG("aj_sr04m init failed (%s): diagnostic falls back to pulseIn\n", esp_err_to_name(e));
-  attachInterrupt(PIN_ECHO, echoIsr, CHANGE);
 }
 
 static void diagDecodeRmt(DiagPing& p) {
@@ -960,7 +1055,7 @@ static String diagJson() {
   String s;
   s.reserve(9000);
   s = "{\"fw\":\"" FW_VERSION "\",\"mode\":\"";
-  s += !rangeDiag ? "off" : (sr04 ? "rmt" : "pulsein");
+  s += rangeMode != 1 ? "off" : (sr04 ? "rmt" : "pulsein");
   s += "\",\"gap_ms\":" + String((unsigned long)DIAG_GAP_MS);
   s += ",\"trig_us\":" + String((int)AJ_SR04M_MODE1_TRIGGER_US);
   s += ",\"idle_ms\":30,\"tick_us\":1,\"us_per_cm\":58.2";
@@ -1009,6 +1104,572 @@ static String diagJson() {
     s += ",\"use\":\"";
     s += p.use;
     s += "\"}";
+  }
+  s += "]}";
+  return s;
+}
+
+// ---------------------------------------------------------------------------
+// fix4 gap sweep (TANK_RANGE_MODE 2 / console "MODE 2").
+// Own RMT RX channel on ECHO (1 us ticks, glitches < 1 us dropped, capture ends
+// SWEEP_IDLE_MS after the last edge) plus the GPIO interrupt (echoIsr), which
+// stays armed for the whole gap so every edge between two triggers is counted.
+// A ping is finalised just before the next trigger, so for fixed gaps it holds
+// everything that happened in the gap.
+// Record flags (CSV "flags"):
+static const uint8_t SF_RMT_DONE = 0x01;   // RMT capture finished (idle seen)
+static const uint8_t SF_RMT_ABORT = 0x02;  // RMT still capturing at the next trigger, stopped
+static const uint8_t SF_TRUNC = 0x04;      // RMT buffer full
+static const uint8_t SF_IRR_PAUSE = 0x08;  // irr80: temperature read + pause right before this ping
+static const uint8_t SF_FIRST_ISR = 0x10;  // first_us taken from interrupt edges (no RMT pulse)
+static const uint8_t SF_ISR_OVF = 0x20;    // more edges than stored
+static const uint8_t SF_TEMP_GAP = 0x40;   // board temperature read inside the gap before this ping
+static const uint8_t SF_RMT_ERR = 0x80;    // rmt_receive failed
+static const uint16_t SW_NONE = 0xFFFF;
+static const int SW_RUNS = 6;
+static const int SW_ISR = 4;
+struct SweepRec {     // 48 bytes
+  uint32_t seq;
+  uint32_t tMs;       // millis() at the trigger
+  uint32_t gapUs;     // actual trigger-to-trigger gap, 0 = first ping after a (re)start
+  uint16_t riseUs;    // first ECHO rise after TRIG low (interrupt), SW_NONE = none
+  uint16_t fallUs;    // fall after that rise
+  uint16_t firstUs;   // first HIGH width, 0 = no pulse
+  uint8_t step;
+  uint8_t flags;
+  uint8_t pre;        // ECHO already HIGH at the trigger
+  uint8_t pulses;     // HIGH runs in the RMT capture (or rises seen by the interrupt)
+  uint8_t isrEdges;   // all interrupt edges in the gap (max 255)
+  uint8_t nRuns;
+  uint16_t runs[SW_RUNS];  // bit 15 = level, 0-14 = us
+  uint8_t nIsr;
+  uint8_t isrLv;      // bit i = level after edge i
+  uint16_t isr[SW_ISR];    // edge time after TRIG low, us (65535 = later)
+};
+struct SweepStat {
+  uint32_t n, multi, aborted, noRise;
+  uint32_t hist[7];   // <20, 20-25, 25-33, 33-45, 45-100, >=100 cm, no echo
+  uint32_t gapMin, gapMax;
+  uint64_t gapSum;
+  uint32_t gapN;
+  uint64_t riseSum;
+  uint32_t riseN;
+  float last[101];    // last 101 echo distances, for the median
+  uint8_t lastN, lastI;
+};
+struct SweepSample {
+  float cm;
+  char use;
+  uint16_t targetMs;
+  uint8_t irregular;
+};
+static SweepRec* sweepRing = nullptr;
+static uint32_t sweepCap = 0;
+static bool sweepPsram = false;
+static uint32_t sweepFreeHeap = 0;
+static SweepStat sweepStats[SWEEP_NSTEPS];
+static portMUX_TYPE sweepMux = portMUX_INITIALIZER_UNLOCKED;
+static QueueHandle_t sweepQ = nullptr;
+static rmt_channel_handle_t swRx = nullptr;
+static rmt_symbol_word_t swSym[48];
+static volatile size_t swSymN = 0;
+static volatile bool swDone = false;
+static volatile uint32_t sweepCycleMs = 0;
+
+static bool IRAM_ATTR swRxDone(rmt_channel_handle_t, const rmt_rx_done_event_data_t* ed, void*) {
+  swSymN = ed->num_symbols;
+  swDone = true;
+  return false;
+}
+
+// Still capturing (no idle seen yet): stop it so the next rmt_receive() works.
+static void swStopIfBusy() {
+  if (swDone || !swRx) return;
+  rmt_disable(swRx);
+  rmt_enable(swRx);
+}
+
+static bool swArm() {
+  swDone = false;
+  swSymN = 0;
+  rmt_receive_config_t rc = {};
+  rc.signal_range_min_ns = 1000;
+  rc.signal_range_max_ns = (uint32_t)SWEEP_IDLE_MS * 1000000u;
+  return rmt_receive(swRx, swSym, sizeof(swSym), &rc) == ESP_OK;
+}
+
+static bool startSweepHw() {
+  if (swRx) return true;
+  rmt_rx_channel_config_t cc = {};
+  cc.clk_src = RMT_CLK_SRC_DEFAULT;
+  cc.resolution_hz = 1000000;
+  cc.mem_block_symbols = 48;
+  cc.gpio_num = (gpio_num_t)PIN_ECHO;
+  if (rmt_new_rx_channel(&cc, &swRx) != ESP_OK) {
+    swRx = nullptr;
+    return false;
+  }
+  rmt_rx_event_callbacks_t cb = {};
+  cb.on_recv_done = swRxDone;
+  if (rmt_rx_register_event_callbacks(swRx, &cb, nullptr) != ESP_OK || rmt_enable(swRx) != ESP_OK) {
+    rmt_del_channel(swRx);
+    swRx = nullptr;
+    return false;
+  }
+  return true;
+}
+
+static void sweepAlloc() {
+  if (sweepRing) return;
+  if (psramFound()) {
+    sweepRing = (SweepRec*)heap_caps_malloc((size_t)SWEEP_REC_PSRAM * sizeof(SweepRec), MALLOC_CAP_SPIRAM);
+    if (sweepRing) {
+      sweepCap = SWEEP_REC_PSRAM;
+      sweepPsram = true;
+    }
+  }
+  if (!sweepRing) {
+    // Keep at least 90 KB of internal heap for WiFi, HTTP and OTA.
+    const uint32_t freeNow = ESP.getFreeHeap();
+    const uint32_t keep = 90u * 1024u;
+    uint32_t n = freeNow > keep ? (freeNow - keep) / sizeof(SweepRec) : 0;
+    if (n > SWEEP_REC_INTERNAL) n = SWEEP_REC_INTERNAL;
+    if (n < 100) n = 100;
+    sweepRing = (SweepRec*)malloc(n * sizeof(SweepRec));
+    if (sweepRing) sweepCap = n;
+  }
+  sweepFreeHeap = ESP.getFreeHeap();
+  LOG("sweep ring: %lu records (%s), free heap %lu\n", (unsigned long)sweepCap, sweepPsram ? "PSRAM" : "internal",
+      (unsigned long)sweepFreeHeap);
+}
+
+static int sweepBucket(uint16_t us) {
+  if (!us) return 6;
+  const float cm = us / 58.2f;
+  if (cm < 20) return 0;
+  if (cm < 25) return 1;
+  if (cm < 33) return 2;
+  if (cm < 45) return 3;
+  if (cm < 100) return 4;
+  return 5;
+}
+
+// Pending ping: what the task knows between its trigger and the next one.
+struct SweepPending {
+  int64_t tTrig;
+  uint32_t tMs;
+  uint32_t gapUs;
+  uint8_t step;
+  uint8_t pre;
+  uint8_t flags;
+};
+
+static void sweepFinalize(const SweepPending& pp) {
+  SweepRec r;
+  memset(&r, 0, sizeof(r));
+  r.tMs = pp.tMs;
+  r.gapUs = pp.gapUs;
+  r.step = pp.step;
+  r.pre = pp.pre;
+  r.flags = pp.flags;
+  r.riseUs = SW_NONE;
+  r.fallUs = SW_NONE;
+  if (swDone) {
+    r.flags |= SF_RMT_DONE;
+    const size_t n = swSymN;
+    if (n >= 48) r.flags |= SF_TRUNC;
+    for (size_t i = 0; i < n; i++) {
+      const uint16_t lv[2] = {(uint16_t)swSym[i].level0, (uint16_t)swSym[i].level1};
+      const uint16_t du[2] = {(uint16_t)swSym[i].duration0, (uint16_t)swSym[i].duration1};
+      for (int k = 0; k < 2; k++) {
+        if (!du[k]) continue;
+        if (lv[k]) {
+          if (!r.firstUs) r.firstUs = du[k];
+          if (r.pulses < 255) r.pulses++;
+        }
+        if (r.nRuns < SW_RUNS) r.runs[r.nRuns++] = (uint16_t)((lv[k] << 15) | (du[k] & 0x7FFF));
+      }
+    }
+  } else if (!(r.flags & SF_RMT_ERR)) {
+    r.flags |= SF_RMT_ABORT;
+  }
+  const uint8_t cnt = isrCount;
+  const uint8_t ni = isrN < DIAG_ISR_MAX ? isrN : DIAG_ISR_MAX;
+  r.isrEdges = cnt;
+  if (cnt > ni) r.flags |= SF_ISR_OVF;
+  uint8_t rises = 0;
+  int32_t rise = -1, fall = -1;
+  for (uint8_t i = 0; i < ni; i++) {
+    int64_t rel = isrT[i] - pp.tTrig;
+    if (rel < 0) rel = 0;
+    const uint16_t t16 = rel > 65535 ? 65535 : (uint16_t)rel;
+    if (isrL[i]) {
+      rises++;
+      if (rise < 0) rise = (int32_t)rel;
+    } else if (rise >= 0 && fall < 0) {
+      fall = (int32_t)rel;
+    }
+    if (r.nIsr < SW_ISR) {
+      if (isrL[i]) r.isrLv |= (uint8_t)(1u << r.nIsr);
+      r.isr[r.nIsr++] = t16;
+    }
+  }
+  if (rise >= 0) r.riseUs = rise > 65534 ? 65534 : (uint16_t)rise;
+  if (fall >= 0) r.fallUs = fall > 65534 ? 65534 : (uint16_t)fall;
+  if (!r.firstUs && rise >= 0 && fall > rise) {
+    r.firstUs = (uint16_t)((fall - rise) > 65535 ? 65535 : (fall - rise));
+    r.flags |= SF_FIRST_ISR;
+  }
+  if (!(r.flags & SF_RMT_DONE) && rises > r.pulses) r.pulses = rises;
+
+  // Stats per step (read by /api/sweep without a lock; a torn counter is harmless).
+  SweepStat& st = sweepStats[r.step];
+  st.n++;
+  if (r.pulses > 1) st.multi++;
+  if (r.flags & SF_RMT_ABORT) st.aborted++;
+  if (r.riseUs == SW_NONE) st.noRise++;
+  st.hist[sweepBucket(r.firstUs)]++;
+  if (r.gapUs) {
+    if (!st.gapN || r.gapUs < st.gapMin) st.gapMin = r.gapUs;
+    if (r.gapUs > st.gapMax) st.gapMax = r.gapUs;
+    st.gapSum += r.gapUs;
+    st.gapN++;
+  }
+  if (r.riseUs != SW_NONE) {
+    st.riseSum += r.riseUs;
+    st.riseN++;
+  }
+  const float cm = r.firstUs ? r.firstUs / 58.2f : NAN;
+  if (r.firstUs) {
+    st.last[st.lastI] = cm;
+    st.lastI = (st.lastI + 1) % 101;
+    if (st.lastN < 101) st.lastN++;
+  }
+
+  portENTER_CRITICAL(&sweepMux);
+  r.seq = sweepSeq + 1;
+  sweepSeq = r.seq;
+  if (sweepRing) sweepRing[(r.seq - 1) % sweepCap] = r;
+  portEXIT_CRITICAL(&sweepMux);
+
+  // Same checks as normal mode (90/20 window, near gate); loop() decides the display.
+  SweepSample s;
+  s.cm = cm;
+  const float d = (r.firstUs >= 1164 && r.firstUs <= 24000) ? cm : NAN;
+  if (isnan(d)) s.use = '-';
+  else if (echoNear(d)) s.use = 'n';
+  else if (!echoOk(d, false)) s.use = 'w';
+  else s.use = 'v';
+  s.targetMs = SWEEP_STEPS[r.step].gapMs;
+  s.irregular = SWEEP_STEPS[r.step].irregular;
+  if (sweepQ) xQueueSend(sweepQ, &s, 0);
+}
+
+static bool sweepEchoOver(int64_t /*tTrig*/, int64_t nowUs) {
+  // Echo seen and the line quiet and LOW for SWEEP_IDLE_MS.
+  if (isrN == 0) return false;
+  const uint8_t last = (isrN < DIAG_ISR_MAX ? isrN : DIAG_ISR_MAX) - 1;
+  bool rose = false;
+  for (uint8_t i = 0; i <= last; i++) if (isrL[i]) rose = true;
+  if (!rose || isrLastL) return false;
+  return nowUs - isrLastT >= (int64_t)SWEEP_IDLE_MS * 1000;
+}
+
+static void sweepWaitUntil(int64_t target) {
+  for (;;) {
+    const int64_t left = target - esp_timer_get_time();
+    if (left <= 0) return;
+    if (left > 2500) vTaskDelay(pdMS_TO_TICKS((uint32_t)((left - 1500) / 1000)));
+    else {
+      esp_rom_delay_us((uint32_t)left);
+      return;
+    }
+  }
+}
+
+static void sweepTask(void*) {
+  vTaskDelay(pdMS_TO_TICKS(3000));
+  SweepPending pp;
+  bool have = false;
+  int64_t lastTrig = 0;
+  int64_t lastTemp = 0;
+  int64_t cycleStart = esp_timer_get_time();
+  uint16_t inStep = 0;
+  for (;;) {
+    if (rangeMode != 2 || sweepPause || !swRx) {
+      if (have) {
+        sweepFinalize(pp);
+        swStopIfBusy();
+        have = false;
+      }
+      vTaskDelay(pdMS_TO_TICKS(50));
+      continue;
+    }
+    const SweepStep& stp = SWEEP_STEPS[sweepStepIdx];
+    uint8_t flags = 0;
+    if (have) {
+      if (stp.gapMs == 0) {
+        // ASAP: wait for the echo to end (or the window to pass), then the guard.
+        for (;;) {
+          const int64_t now = esp_timer_get_time();
+          if (sweepEchoOver(pp.tTrig, now) || now - pp.tTrig >= (int64_t)SWEEP_MAX_WIN_MS * 1000) break;
+          vTaskDelay(1);
+        }
+        sweepWaitUntil(esp_timer_get_time() + SWEEP_GUARD_US);
+      } else {
+        const int64_t target = lastTrig + (int64_t)stp.gapMs * 1000;
+        const bool irrEvent = stp.irregular && esp_timer_get_time() - lastTemp >= (int64_t)SWEEP_IRR_EVERY_MS * 1000;
+        if (!stp.irregular && target - esp_timer_get_time() > 25000 &&
+            esp_timer_get_time() - lastTemp >= 2000000) {
+          // Clean steps: read the board temperature in the middle of a long gap.
+          sweepWaitUntil(lastTrig + 20000);
+          sampleBoardTemp();
+          lastTemp = esp_timer_get_time();
+          flags |= SF_TEMP_GAP;
+        }
+        sweepWaitUntil(target);
+        if (irrEvent) {
+          // Old firmware: temperature read every 2 s right before a ping.
+          sampleBoardTemp();
+          lastTemp = esp_timer_get_time();
+          if (SWEEP_IRR_EXTRA_MS) vTaskDelay(pdMS_TO_TICKS(SWEEP_IRR_EXTRA_MS));
+          flags |= SF_IRR_PAUSE;
+        }
+      }
+      sweepFinalize(pp);
+      swStopIfBusy();
+    }
+    // Trigger.
+    const uint8_t pre = digitalRead(PIN_ECHO) == HIGH ? 1 : 0;
+    if (!swArm()) flags |= SF_RMT_ERR;
+    isrArmed = false;
+    isrN = 0;
+    isrCount = 0;
+    isrLastL = pre;
+    isrArmed = true;
+    digitalWrite(PIN_TRIG, HIGH);
+    esp_rom_delay_us(20);
+    digitalWrite(PIN_TRIG, LOW);
+    const int64_t t = esp_timer_get_time();
+    pp.tTrig = t;
+    pp.tMs = millis();
+    pp.gapUs = have ? (uint32_t)((t - lastTrig) > 0xFFFFFFFFLL ? 0xFFFFFFFFu : (t - lastTrig)) : 0;
+    pp.step = sweepStepIdx;
+    pp.pre = pre;
+    pp.flags = flags;
+    lastTrig = t;
+    have = true;
+    if (++inStep >= stp.pings) {
+      inStep = 0;
+      const SweepStat& st = sweepStats[sweepStepIdx];
+      LOG("SWEEP step %s done: total n=%lu gap avg %lu us, rise avg %lu us, multi %lu, none %lu\n", stp.name,
+          (unsigned long)st.n, (unsigned long)(st.gapN ? st.gapSum / st.gapN : 0),
+          (unsigned long)(st.riseN ? st.riseSum / st.riseN : 0), (unsigned long)st.multi, (unsigned long)st.hist[6]);
+      uint8_t nx = sweepStepIdx + 1;
+      if (nx >= SWEEP_NSTEPS) {
+        nx = 0;
+        sweepCycle = sweepCycle + 1;
+        sweepCycleMs = (uint32_t)((t - cycleStart) / 1000);
+        cycleStart = t;
+      }
+      sweepStepIdx = nx;  // the next gap already uses the new step's timing
+    }
+  }
+}
+
+static void startSweep() {
+  if (!sweepQ) sweepQ = xQueueCreate(64, sizeof(SweepSample));
+  sweepAlloc();
+  if (!startSweepHw()) {
+    LOGLN("sweep: RMT RX channel failed, sweep off");
+    return;
+  }
+  static bool taskUp = false;
+  if (!taskUp) {
+    taskUp = xTaskCreatePinnedToCore(sweepTask, "sweep", 6144, nullptr, 2, nullptr, 1) == pdPASS;
+  }
+  LOG("sweep: %d steps, %d pings/step, idle %d ms, ASAP window %d ms\n", SWEEP_NSTEPS, SWEEP_PINGS_PER_STEP,
+      SWEEP_IDLE_MS, SWEEP_MAX_WIN_MS);
+}
+
+// loop(): display from sweep pings. Only steps with gap >= SWEEP_DISPLAY_MIN_GAP_MS
+// (not irr80) count; a value shows only when 3+ valid pings from the last 30 s
+// exist, as their median. Otherwise "--", and fault after 60 s.
+static void serviceSweepDisplay(uint32_t now) {
+  static float val[DIAG_MED_N];
+  static uint32_t at[DIAG_MED_N];
+  static uint8_t vn = 0, vi = 0;
+  static char uses[100];
+  static uint8_t un = 0, ui = 0;
+  static uint32_t lastCalc = 0;
+  bool changed = false;
+  SweepSample s;
+  while (sweepQ && xQueueReceive(sweepQ, &s, 0) == pdTRUE) {
+    rawCm = s.cm;
+    uses[ui] = s.use;
+    ui = (ui + 1) % 100;
+    if (un < 100) un++;
+    if (s.use == 'v' && !s.irregular && s.targetMs >= SWEEP_DISPLAY_MIN_GAP_MS) {
+      val[vi] = s.cm;
+      at[vi] = now;
+      vi = (vi + 1) % DIAG_MED_N;
+      if (vn < DIAG_MED_N) vn++;
+      changed = true;
+    }
+  }
+  if (!changed && now - lastCalc < 1000) return;
+  lastCalc = now;
+  unsigned nNear = 0, nValid = 0;
+  for (uint8_t i = 0; i < un; i++) {
+    if (uses[i] == 'n') nNear++;
+    if (uses[i] == 'v') nValid++;
+  }
+  lastNearPct = un ? (uint8_t)((100u * nNear) / un) : 0;
+  lastValidPct = un ? (uint8_t)((100u * nValid) / un) : 0;
+  float tmp[DIAG_MED_N];
+  uint8_t n = 0;
+  for (uint8_t i = 0; i < vn; i++) {
+    if (now - at[i] <= 30000) tmp[n++] = val[i];
+  }
+  if (n >= 3) {
+    sortFloats(tmp, n);
+    smoothCm = quantile(tmp, n, 0.5f);
+    spreadCm = tmp[n - 1] - tmp[0];
+    readingStable = spreadCm <= 3.0f;
+    if (changed) lastAccept = now;
+    diagValidN = n;
+  } else {
+    if (!isnan(smoothCm)) LOGLN("sweep display: fewer than 3 valid pings in 30 s, showing --");
+    smoothCm = NAN;
+    readingStable = false;
+    diagValidN = 0;
+  }
+}
+
+static void sweepCsvLine(char* b, size_t bn, const SweepRec& r) {
+  char runs[64], isr[48];
+  size_t o = 0;
+  runs[0] = 0;
+  for (uint8_t i = 0; i < r.nRuns; i++)
+    o += snprintf(runs + o, sizeof(runs) - o, "%s%c%u", i ? ";" : "", (r.runs[i] >> 15) ? 'H' : 'L',
+                  (unsigned)(r.runs[i] & 0x7FFF));
+  o = 0;
+  isr[0] = 0;
+  for (uint8_t i = 0; i < r.nIsr; i++)
+    o += snprintf(isr + o, sizeof(isr) - o, "%s%c%u", i ? ";" : "", ((r.isrLv >> i) & 1) ? 'R' : 'F',
+                  (unsigned)r.isr[i]);
+  char rise[8], fall[8], cm[10];
+  if (r.riseUs == SW_NONE) rise[0] = 0; else snprintf(rise, sizeof(rise), "%u", (unsigned)r.riseUs);
+  if (r.fallUs == SW_NONE) fall[0] = 0; else snprintf(fall, sizeof(fall), "%u", (unsigned)r.fallUs);
+  if (r.firstUs) snprintf(cm, sizeof(cm), "%.1f", r.firstUs / 58.2f); else cm[0] = 0;
+  snprintf(b, bn, "%lu,%lu,%s,%u,%lu,%u,%u,%s,%u,%s,%s,%u,%u,%s,%s\n", (unsigned long)r.seq, (unsigned long)r.tMs,
+           SWEEP_STEPS[r.step].name, (unsigned)SWEEP_STEPS[r.step].gapMs, (unsigned long)r.gapUs, (unsigned)r.pre,
+           (unsigned)r.firstUs, cm, (unsigned)r.pulses, rise, fall, (unsigned)r.isrEdges, (unsigned)r.flags, runs, isr);
+}
+
+// GET /api/sweep.csv?from=SEQ&max=N  (read-only). Streams stored pings with
+// seq >= from (oldest kept if from is older), at most max (default 3000).
+static void handleSweepCsv() {
+  uint32_t from = server.hasArg("from") ? strtoul(server.arg("from").c_str(), nullptr, 10) : 0;
+  uint32_t mx = server.hasArg("max") ? strtoul(server.arg("max").c_str(), nullptr, 10) : 3000;
+  if (mx == 0 || mx > 20000) mx = 20000;
+  portENTER_CRITICAL(&sweepMux);
+  const uint32_t newest = sweepSeq;
+  portEXIT_CRITICAL(&sweepMux);
+  const uint32_t oldest = !sweepCap || newest == 0 ? 1 : (newest > sweepCap ? newest - sweepCap + 1 : 1);
+  if (from < oldest) from = oldest;
+  server.setContentLength(CONTENT_LENGTH_UNKNOWN);
+  server.sendHeader("X-Sweep-Oldest", String((unsigned long)oldest));
+  server.sendHeader("X-Sweep-Newest", String((unsigned long)newest));
+  server.send(200, "text/csv", "");
+  server.sendContent("seq,t_ms,step,target_ms,gap_us,pre,first_us,cm,pulses,rise_us,fall_us,isr_edges,flags,runs,isr\n");
+  char chunk[1460];
+  size_t cl = 0;
+  uint32_t sent = 0;
+  for (uint32_t q = from; sweepRing && q <= newest && sent < mx; q++, sent++) {
+    SweepRec r;
+    bool ok;
+    portENTER_CRITICAL(&sweepMux);
+    r = sweepRing[(q - 1) % sweepCap];
+    ok = r.seq == q;  // overwritten meanwhile: skip
+    portEXIT_CRITICAL(&sweepMux);
+    if (!ok) continue;
+    char line[200];
+    sweepCsvLine(line, sizeof(line), r);
+    const size_t ll = strlen(line);
+    if (cl + ll >= sizeof(chunk)) {
+      server.sendContent(chunk, cl);
+      cl = 0;
+    }
+    memcpy(chunk + cl, line, ll);
+    cl += ll;
+  }
+  if (cl) server.sendContent(chunk, cl);
+  server.sendContent("");
+}
+
+// GET /api/sweep: summary per gap step since boot.
+static String sweepJson() {
+  String s;
+  s.reserve(6000);
+  s = "{\"fw\":\"" FW_VERSION "\",\"mode\":\"";
+  s += rangeMode == 2 ? (swRx ? "sweep" : "sweep-failed") : "off";
+  s += "\",\"paused\":";
+  s += sweepPause ? "1" : "0";
+  s += ",\"cap\":" + String((unsigned long)sweepCap);
+  s += ",\"psram\":";
+  s += sweepPsram ? "1" : "0";
+  s += ",\"free_heap\":" + String((unsigned long)ESP.getFreeHeap());
+  const uint32_t newest = sweepSeq;
+  s += ",\"newest\":" + String((unsigned long)newest);
+  s += ",\"oldest\":" + String((unsigned long)(newest > sweepCap ? newest - sweepCap + 1 : (newest ? 1 : 0)));
+  s += ",\"cycle\":" + String((unsigned long)sweepCycle);
+  s += ",\"cycle_ms\":" + String((unsigned long)sweepCycleMs);
+  s += ",\"step\":\"";
+  s += SWEEP_STEPS[sweepStepIdx].name;
+  s += "\",\"idle_ms\":" + String(SWEEP_IDLE_MS);
+  s += ",\"max_win_ms\":" + String(SWEEP_MAX_WIN_MS);
+  s += ",\"guard_us\":" + String(SWEEP_GUARD_US);
+  s += ",\"trig_us\":20,\"gate\":" + String(nearGateCm(), 1);
+  s += ",\"lvl\":";
+  s += levelWet ? "1" : "0";
+  s += ",\"cm\":";
+  s += isnan(smoothCm) ? "-1" : String(smoothCm, 1);
+  s += ",\"steps\":[";
+  static const char* HN[7] = {"lt20", "20_25", "25_33", "33_45", "45_100", "ge100", "none"};
+  for (int i = 0; i < SWEEP_NSTEPS; i++) {
+    const SweepStat& st = sweepStats[i];
+    if (i) s += ",";
+    s += "{\"name\":\"";
+    s += SWEEP_STEPS[i].name;
+    s += "\",\"target_ms\":" + String((unsigned)SWEEP_STEPS[i].gapMs);
+    s += ",\"pings\":" + String((unsigned)SWEEP_STEPS[i].pings);
+    s += ",\"n\":" + String((unsigned long)st.n);
+    s += ",\"gap_us_min\":" + String((unsigned long)(st.gapN ? st.gapMin : 0));
+    s += ",\"gap_us_avg\":" + String((unsigned long)(st.gapN ? st.gapSum / st.gapN : 0));
+    s += ",\"gap_us_max\":" + String((unsigned long)st.gapMax);
+    s += ",\"rise_us_avg\":" + String((unsigned long)(st.riseN ? st.riseSum / st.riseN : 0));
+    s += ",\"hist\":{";
+    for (int h = 0; h < 7; h++) {
+      if (h) s += ",";
+      s += "\"";
+      s += HN[h];
+      s += "\":" + String((unsigned long)st.hist[h]);
+    }
+    s += "},\"median_cm\":";
+    float tmp[101];
+    const uint8_t n = st.lastN;
+    for (uint8_t k = 0; k < n; k++) tmp[k] = st.last[k];
+    if (n) {
+      sortFloats(tmp, n);
+      s += String(quantile(tmp, n, 0.5f), 1);
+    } else {
+      s += "-1";
+    }
+    s += ",\"multi\":" + String((unsigned long)st.multi);
+    s += ",\"aborted\":" + String((unsigned long)st.aborted);
+    s += ",\"no_rise\":" + String((unsigned long)st.noRise);
+    s += "}";
   }
   s += "]}";
   return s;
@@ -1313,6 +1974,11 @@ static bool levelIsWet(uint32_t now) {
 
 // Console lines (UART0 and USB CDC): "DEBUG 1" / "DEBUG 0" toggles raw ping logs.
 // "RESET" clears the settings, and is accepted only on UART0 as before.
+static void logRangeMode() {
+  LOG("range mode %u: %s\n", (unsigned)rangeMode,
+      rangeMode == 2 ? "gap sweep" : rangeMode == 1 ? "RMT diagnostic, 1 ping / 5 s" : "normal pulseIn batches");
+}
+
 static void handleLine(const char* line, bool fromUart) {
   if (fromUart && !strcasecmp(line, "RESET")) {
     clearCfg();
@@ -1323,9 +1989,12 @@ static void handleLine(const char* line, bool fromUart) {
   } else if (!strcasecmp(line, "DEBUG 0")) {
     dbgRaw = false;
     LOGLN("debug raw ping: off");
-  } else if (!strcasecmp(line, "DIAG 1") || !strcasecmp(line, "DIAG 0")) {
-    // Runtime switch, not saved: a reboot goes back to TANK_RANGE_DIAG.
-    rangeDiag = line[5] == '1';
+  } else if (!strcasecmp(line, "DIAG 1") || !strcasecmp(line, "DIAG 0") || !strcasecmp(line, "MODE 0") ||
+             !strcasecmp(line, "MODE 1") || !strcasecmp(line, "MODE 2")) {
+    // Runtime switch, not saved: a reboot goes back to TANK_RANGE_MODE.
+    rangeMode = (uint8_t)(line[5] - '0');
+    if (rangeMode == 1 && !sr04) startSr04();
+    if (rangeMode == 2) startSweep();
     smoothCm = NAN;
     distN = 0;
     distI = 0;
@@ -1333,7 +2002,7 @@ static void handleLine(const char* line, bool fromUart) {
     diagValidI = 0;
     readingStable = false;
     tightSince = 0;
-    LOG("range mode: %s\n", rangeDiag ? "RMT diagnostic, 1 ping / 5 s" : "normal pulseIn batches");
+    logRangeMode();
   }
 }
 
@@ -1414,10 +2083,12 @@ void setup() {
     saveTrim();
   }
   migrateGeometry();
-  startSr04();
-  LOG("range mode: %s\n", rangeDiag ? "RMT diagnostic, 1 ping / 5 s" : "normal pulseIn batches");
+  attachInterrupt(PIN_ECHO, echoIsr, CHANGE);
+  if (rangeMode == 1) startSr04();
+  logRangeMode();
   startRadio();
   startHttp();
+  if (rangeMode == 2) startSweep();  // after the radio, so the ring size leaves heap for it
   chosenIps();
   LOG("open http://%s:%u\n", bleIp(), HTTP_PORT);
 }
@@ -1434,11 +2105,12 @@ void loop() {
   pollUdp();
   levelWet = levelIsWet(now);
   static uint32_t lastTemp = 0;
-  if (lastTemp == 0 || now - lastTemp >= 2000) {
+  if (rangeMode != 2 && (lastTemp == 0 || now - lastTemp >= 2000)) {  // sweep task reads it itself
     lastTemp = now;
     sampleBoardTemp();
   }
-  if (rangeDiag) serviceDiag(now);
+  if (rangeMode == 2) serviceSweepDisplay(now);
+  else if (rangeMode == 1) serviceDiag(now);
   else serviceRange(now);
   serviceFault(now);
   logRangeStatus(now);
