@@ -100,6 +100,14 @@ Read-only, fix3 and later. Last 24 diagnostic pings, newest first. One trigger (
 
 HTML setup page. Since fix6 it is streamed in 1 KB chunks.
 
+### Echo lab (fix7 and later, tests only)
+
+Off at every boot, nothing is stored. `POST /lab?mode=N[&n=60][&min=15]` starts, `mode=0` stops (also console `LAB N`). Modes: 1 gap sweep (min, 25, 40, 60, 80, 100, 200, 500 ms), 2 board-temperature read policy at 80 ms (none, right before the ping, mid-gap, before + 10 ms pause; plus 200 ms before), 3 first ping after 1 s / 2 s / 5 s of silence. `n` = pings per step (x5 for mode 2), `min` = time limit (max 60). Every ECHO edge is time-stamped by interrupt, so a second pulse shows as `rise2`.
+
+- `GET /api/lab`: state, heap, per-step histograms (lt20, 20_25, 25_33, 33_45, 45_100, ge100, none) and the same for pings less than 100 ms after a temperature read. About 2 KB, streamed.
+- `GET /api/lab.csv?from=SEQ`: last 320 pings (about 25 KB max, streamed). Columns `seq,run,step,gap_us,pre,rise1,fall1,w1,cm1,rise2,fall2,edges,since_temp_us,temp_us,flags`. Flags: 1 temp read right before, 2 temp read inside the window, 4 first ping after idle, 8 more than 8 edges, 16 ASAP step saw no echo in 30 ms, 32 first edge was a fall, 128 first ping of a step.
+- Auto-stop: heap_max < 40 KB or free < 60 KB, an OTA upload, the time limit, a reboot. While it runs `cm` is -1 and `fault` becomes 1 after 45 s (normal ranging is paused). `/api/status` shows `lab` and `lab_n`.
+
 ### `GET /recovery` (also `GET /update`)
 
 fix6 and later. Tiny static page (from flash, no heap): firmware upload to `POST /update` and a reboot button. Use it when the full page is slow.
