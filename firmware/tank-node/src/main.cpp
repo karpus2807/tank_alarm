@@ -24,7 +24,12 @@
 // 25 cm) plus OTA safety: rollback after a failed health check, streamed web page,
 // /recovery page, POST /reboot, low-heap and loop/HTTP watchdogs.
 // The fix3/fix4 RMT diagnostic and gap sweep are NOT built in (git commit 70f3ef7).
-#define FW_VERSION "tank-2026.12.05-fix8-lab"
+// fix9-strat = fix8 + project strategies on runtime /lab knobs (from public JSN-SR04T tank
+// projects): valid range gate (min/max cm), ECHO pull (none/up/down), and a strategy stage
+// after the batch: NewPing ping_median, collect-K-valid median, two-agree, median+EMA,
+// jump reject, 1D Kalman. Per-ping and per-output share near 22 cm and 26-28 cm in /api/lab.
+// Static RAM only (about 0.1 KB more than fix8). Normal ranging unchanged.
+#define FW_VERSION "tank-2026.12.05-fix9-strat"
 
 // Raw ping debug lines (every ping). Off by default. Turn on at runtime with
 // the console command "DEBUG 1" (USB or UART0) and off with "DEBUG 0".
@@ -691,7 +696,7 @@ static void handleReboot() {
 // Safety: auto-stop on heap_max < 40 KB or free < 60 KB, on OTA, at the time limit
 // (1-120 min). While it runs the display shows "--" + fault because ranging is paused.
 #ifndef LAB_RING
-#define LAB_RING 240
+#define LAB_RING 236  // fix9: 4 fewer (128 B) pays for the strategy stage, static RAM stays at fix8 level
 #endif
 #ifndef LAB_PINGS
 #define LAB_PINGS 60
@@ -705,7 +710,7 @@ static const uint32_t LAB_PULSEIN_CAP_US = 40000;
 enum { LT_NONE = 0, LT_BEFORE = 1, LT_AT = 2, LT_PAUSE = 3 };
 enum { LCAP_FIRST = 0, LCAP_ALL = 1, LCAP_PULSEIN = 2 };
 enum { LF_RAW = 0, LF_MEDIAN = 1, LF_MODE = 2 };
-static const uint8_t LAB_PARAM_VER = 1;
+static const uint8_t LAB_PARAM_VER = 2;  // fix9: strategy fields added
 struct LabParams {
   uint16_t gapMs;        // 0 = as soon as the echo is over, else 18..2000
   uint16_t trigUs;       // 10..1000
@@ -722,12 +727,23 @@ struct LabParams {
   uint8_t capture;       // LCAP_*
   uint8_t preset;        // 0 manual, 1 gap sweep, 2 temperature policy, 3 first ping after idle
   uint8_t ver;
+  // fix9 strategy knobs (only change how readings are judged, except pull = ECHO input mode)
+  uint8_t strat;         // LS_*
+  uint8_t pull;          // 0 INPUT, 1 INPUT_PULLUP, 2 INPUT_PULLDOWN (lab only, INPUT again at stop)
+  uint8_t minCm;         // 0..250: per-ping reading below this = rejected "too close"
+  uint8_t maxCm;         // 1..250: per-ping reading above this = rejected "too far"
+  uint8_t kValid;        // LS_KVALID: valid pings needed in a batch (1..50)
+  uint8_t tolCm;         // LS_AGREE / LS_JUMP: agreement tolerance 1..50 cm
+  uint8_t emaPct;        // LS_EMA: alpha 1..100 %
+  uint8_t jumpCm;        // LS_JUMP: max jump 1..100 cm
 };
+enum { LS_NONE = 0, LS_NEWPING = 1, LS_KVALID = 2, LS_AGREE = 3, LS_EMA = 4, LS_JUMP = 5, LS_KALMAN = 6 };
 static LabParams labP;
 static void labDefaults(LabParams& p) {
   p.gapMs = 80; p.trigUs = 20; p.winUs = 30000; p.tempOffMs = 30; p.tempEveryMs = 2000; p.idleMs = 0;
   p.stepPings = LAB_PINGS; p.minutes = LAB_MAX_MIN; p.blankCm = 0; p.batchN = 5; p.filt = LF_MEDIAN;
   p.tempPos = LT_NONE; p.capture = LCAP_ALL; p.preset = 0; p.ver = LAB_PARAM_VER;
+  p.strat = LS_NONE; p.pull = 0; p.minCm = 0; p.maxCm = 250; p.kValid = 3; p.tolCm = 2; p.emaPct = 30; p.jumpCm = 10;
 }
 static long labClampL(long v, long lo, long hi) { return v < lo ? lo : v > hi ? hi : v; }
 static void labClamp(LabParams& p) {
@@ -745,6 +761,14 @@ static void labClamp(LabParams& p) {
   if (p.tempPos > LT_PAUSE) p.tempPos = LT_NONE;
   if (p.capture > LCAP_PULSEIN) p.capture = LCAP_ALL;
   if (p.preset > 3) p.preset = 0;
+  if (p.strat > LS_KALMAN) p.strat = LS_NONE;
+  if (p.pull > 2) p.pull = 0;
+  p.minCm = (uint8_t)labClampL(p.minCm, 0, 250);
+  p.maxCm = (uint8_t)labClampL(p.maxCm, 1, 250);
+  p.kValid = (uint8_t)labClampL(p.kValid, 1, 50);
+  p.tolCm = (uint8_t)labClampL(p.tolCm, 1, 50);
+  p.emaPct = (uint8_t)labClampL(p.emaPct, 1, 100);
+  p.jumpCm = (uint8_t)labClampL(p.jumpCm, 1, 100);
   p.ver = LAB_PARAM_VER;
 }
 // NVS namespace "lab" only (never "cfg"): key "p" = LabParams, "auto" = start at boot.
@@ -832,6 +856,80 @@ static uint16_t labBatchRing[10];  // last batch results, 0.1 cm, LAB_NONE = non
 static uint8_t labBatchHead = 0, labBatchCount = 0;
 static float labBatchVals[50];
 static uint8_t labBatchValN = 0, labBatchPings = 0;
+// fix9 strategy stage: counters + last 10 outputs (all static, ~120 B)
+struct LabStrat {
+  uint32_t pn, p22, p27, close, far, noecho;  // per ping: total, 21-24 cm, 26-28 cm, gate rejects, no echo
+  uint32_t batches, out, fail, o22, o27;       // per batch output
+  uint32_t oh[7];                              // output buckets like hist
+  float prev, acc, ema, kx, kp, pend;          // filter state, NAN = empty
+  uint8_t pendN;
+};
+static LabStrat labS;
+static uint16_t labSRing[10];
+static uint8_t labSHead = 0, labSCount = 0;
+static int labBucketCm(float cm) {
+  if (isnan(cm)) return 6;
+  if (cm < 20) return 0;
+  if (cm < 25) return 1;
+  if (cm < 33) return 2;
+  if (cm < 45) return 3;
+  if (cm < 100) return 4;
+  return 5;
+}
+static void labStratReset() {
+  memset(&labS, 0, sizeof(labS));
+  labS.prev = labS.acc = labS.ema = labS.kx = labS.pend = NAN;
+  labS.kp = 25.0f;
+  labSHead = labSCount = 0;
+}
+// One batch is closed: v = the batch value after the fix8 filter, nValid = valid pings in it.
+static void labStratOut(float v, uint8_t nValid) {
+  labS.batches++;
+  float o = NAN;
+  const float tol = labP.tolCm;
+  switch (labP.strat) {
+    case LS_NONE: o = v; break;
+    case LS_NEWPING: o = v; break;  // median of the valid pings (filter forced to median)
+    case LS_KVALID: o = nValid >= labP.kValid ? v : NAN; break;
+    case LS_AGREE:
+      if (!isnan(v) && !isnan(labS.prev) && fabsf(v - labS.prev) <= tol) o = v;
+      labS.prev = v;
+      break;
+    case LS_EMA:
+      if (!isnan(v)) labS.ema = isnan(labS.ema) ? v : labS.ema + (labP.emaPct / 100.0f) * (v - labS.ema);
+      o = labS.ema;
+      break;
+    case LS_JUMP:
+      if (isnan(v)) { o = labS.acc; break; }
+      if (isnan(labS.acc) || fabsf(v - labS.acc) <= labP.jumpCm) { labS.acc = v; labS.pendN = 0; o = v; break; }
+      // a jump: accept the new level only after 3 batches that agree with each other
+      if (labS.pendN && fabsf(v - labS.pend) <= tol) labS.pendN++; else { labS.pend = v; labS.pendN = 1; }
+      if (labS.pendN >= 3) { labS.acc = v; labS.pendN = 0; o = v; } else o = NAN;
+      break;
+    case LS_KALMAN:
+      if (!isnan(v)) {
+        if (isnan(labS.kx)) { labS.kx = v; labS.kp = 4.0f; }
+        else {
+          labS.kp += 0.05f;                       // process noise (cm^2 per batch)
+          const float k = labS.kp / (labS.kp + 4.0f);  // measurement noise 4 cm^2 (2 cm sd)
+          labS.kx += k * (v - labS.kx);
+          labS.kp *= (1 - k);
+        }
+      }
+      o = labS.kx;
+      break;
+  }
+  if (isnan(o)) labS.fail++;
+  else {
+    labS.out++;
+    if (o >= 21 && o < 24) labS.o22++;
+    if (o >= 26 && o <= 28) labS.o27++;
+  }
+  labS.oh[labBucketCm(o)]++;
+  labSRing[labSHead] = isnan(o) ? 0xFFFF : (uint16_t)(o * 10 + 0.5f);
+  labSHead = (uint8_t)((labSHead + 1) % 10);
+  if (labSCount < 10) labSCount++;
+}
 static uint8_t labRun = 0;
 static uint8_t labStep = 0;
 static uint16_t labInStep = 0;
@@ -898,6 +996,7 @@ static void labStop(const char* why) {
   if (!labMode) return;
   labArmed = false;
   detachInterrupt(PIN_ECHO);
+  pinMode(PIN_ECHO, INPUT);  // fix9: normal ranging always uses plain INPUT
   labMode = 0;
   labPend = false;
   lastAccept = 0;  // normal ranging starts from scratch: "--" until it has a valid batch
@@ -914,6 +1013,7 @@ static bool labStartP(const char* why, const char** err) {
   memset(labH, 0, sizeof(labH));
   memset(labPc, 0, sizeof(labPc));
   labBatchHead = labBatchCount = labBatchValN = labBatchPings = 0;
+  labStratReset();
   labRun++;
   labStartSeq = labSeq;
   labStep = 0;
@@ -933,11 +1033,13 @@ static bool labStartP(const char* why, const char** err) {
   labDeadline = millis() + (uint32_t)labP.minutes * 60000u;
   labNextUs = (uint32_t)esp_timer_get_time() + 50000 + (labIdleNext ? (uint32_t)labP.idleMs * 1000u : 0);
   labReason = why;
+  pinMode(PIN_ECHO, labP.pull == 1 ? INPUT_PULLUP : labP.pull == 2 ? INPUT_PULLDOWN : INPUT);  // fix9 knob
   attachInterrupt(PIN_ECHO, labIsr, CHANGE);
   labMode = 1;
   smoothCm = NAN;
   readingStable = false;
-  LOG("LAB started (%s): preset %u gap %u trig %u win %lu blank %u n %u filt %u temp %u idle %u cap %u, %u min\n", why,
+  LOG("LAB started (%s): strat %u pull %u gate %u-%u, preset %u gap %u trig %u win %lu blank %u n %u filt %u temp %u idle %u cap %u, %u min\n", why,
+      (unsigned)labP.strat, (unsigned)labP.pull, (unsigned)labP.minCm, (unsigned)labP.maxCm,
       (unsigned)labP.preset, (unsigned)labP.gapMs, (unsigned)labP.trigUs, (unsigned long)labP.winUs, (unsigned)labP.blankCm,
       (unsigned)labP.batchN, (unsigned)labP.filt, (unsigned)labP.tempPos, (unsigned)labP.idleMs, (unsigned)labP.capture,
       (unsigned)labP.minutes);
@@ -959,15 +1061,27 @@ static int labCmpF(const void* a, const void* b) {
   return x < y ? -1 : x > y ? 1 : 0;
 }
 static void labBatchPush(float cm) {
+  labS.pn++;
+  if (isnan(cm)) labS.noecho++;
+  else {
+    if (cm >= 21 && cm < 24) labS.p22++;
+    if (cm >= 26 && cm <= 28) labS.p27++;
+    if (cm < labP.minCm) { labS.close++; cm = NAN; }
+    else if (cm > labP.maxCm) { labS.far++; cm = NAN; }
+  }
   if (!isnan(cm) && labBatchValN < 50) labBatchVals[labBatchValN++] = cm;
-  if (++labBatchPings < labP.batchN) return;
+  ++labBatchPings;
+  const bool early = labP.strat == LS_KVALID && labBatchValN >= labP.kValid;  // collect until K valid
+  if (labBatchPings < labP.batchN && !early) return;
+  const uint8_t nValid = labBatchValN;
+  const uint8_t filt = labP.strat == LS_NEWPING || labP.strat == LS_KVALID ? LF_MEDIAN : labP.filt;
   float v = NAN;
   if (labBatchValN) {
-    if (labP.filt == LF_RAW) {
+    if (filt == LF_RAW) {
       v = labBatchVals[labBatchValN - 1];
     } else {
       qsort(labBatchVals, labBatchValN, sizeof(float), labCmpF);
-      if (labP.filt == LF_MEDIAN) {
+      if (filt == LF_MEDIAN) {
         v = labBatchVals[labBatchValN / 2];
       } else {  // mode of a 1 cm histogram: the most common bin, then the mean inside it
         int best = 0, bestN = 0;
@@ -988,6 +1102,7 @@ static void labBatchPush(float cm) {
   labBatchHead = (uint8_t)((labBatchHead + 1) % 10);
   if (labBatchCount < 10) labBatchCount++;
   labBatchValN = labBatchPings = 0;
+  labStratOut(v, nValid);
 }
 
 static void labFinalize(const LabStep& st, uint32_t nowUs, uint32_t winUs) {
@@ -1192,10 +1307,24 @@ static void labU16(const char* sep, uint16_t v) {  // 0.1 cm value as cm, -1 = n
 }
 static void labParamsJson() {
   labOut("{\"gap\":%u,\"trig\":%u,\"win\":%lu,\"blank\":%u,\"n\":%u,\"filt\":%u,\"temp\":%u,\"toff\":%u,\"tev\":%u,"
-         "\"idle\":%u,\"cap\":%u,\"preset\":%u,\"sp\":%u,\"min\":%u}",
+         "\"idle\":%u,\"cap\":%u,\"preset\":%u,\"sp\":%u,\"min\":%u,",
          (unsigned)labP.gapMs, (unsigned)labP.trigUs, (unsigned long)labP.winUs, (unsigned)labP.blankCm, (unsigned)labP.batchN,
          (unsigned)labP.filt, (unsigned)labP.tempPos, (unsigned)labP.tempOffMs, (unsigned)labP.tempEveryMs, (unsigned)labP.idleMs,
          (unsigned)labP.capture, (unsigned)labP.preset, (unsigned)labP.stepPings, (unsigned)labP.minutes);
+  labOut("\"strat\":%u,\"pull\":%u,\"minc\":%u,\"maxc\":%u,\"k\":%u,\"tol\":%u,\"ema\":%u,\"jump\":%u}",
+         (unsigned)labP.strat, (unsigned)labP.pull, (unsigned)labP.minCm, (unsigned)labP.maxCm, (unsigned)labP.kValid,
+         (unsigned)labP.tolCm, (unsigned)labP.emaPct, (unsigned)labP.jumpCm);
+}
+static void labStratJson() {
+  labOut(",\"s\":{\"pn\":%lu,\"p22\":%lu,\"p27\":%lu,\"close\":%lu,\"far\":%lu,\"noecho\":%lu,\"batches\":%lu,"
+         "\"out\":%lu,\"fail\":%lu,\"o22\":%lu,\"o27\":%lu,\"oh\":[%lu,%lu,%lu,%lu,%lu,%lu,%lu],\"last\":[",
+         (unsigned long)labS.pn, (unsigned long)labS.p22, (unsigned long)labS.p27, (unsigned long)labS.close,
+         (unsigned long)labS.far, (unsigned long)labS.noecho, (unsigned long)labS.batches, (unsigned long)labS.out,
+         (unsigned long)labS.fail, (unsigned long)labS.o22, (unsigned long)labS.o27, (unsigned long)labS.oh[0],
+         (unsigned long)labS.oh[1], (unsigned long)labS.oh[2], (unsigned long)labS.oh[3], (unsigned long)labS.oh[4],
+         (unsigned long)labS.oh[5], (unsigned long)labS.oh[6]);
+  for (int i = 0; i < labSCount; i++) labU16(i ? "," : "", labSRing[(labSHead + 10 - labSCount + i) % 10]);
+  labOut("]}");
 }
 
 // GET /api/lab/live: small live view for the /lab page (about 1.2-1.8 KB), streamed.
@@ -1211,6 +1340,7 @@ static void handleLabLive() {
          labMode ? (long)((int32_t)(labDeadline - millis()) / 1000) : 0L, (unsigned long)ESP.getFreeHeap(),
          (unsigned long)ESP.getMaxAllocHeap(), (unsigned long)ESP.getMinFreeHeap(), (unsigned)labHasSaved, (unsigned)labAuto);
   labParamsJson();
+  labStratJson();
   labOut(",\"pc\":[%lu,%lu,%lu,%lu],\"h\":[", (unsigned long)labPc[0], (unsigned long)labPc[1], (unsigned long)labPc[2],
          (unsigned long)labPc[3]);
   for (int i = 0; i < 25; i++) labOut("%s%lu", i ? "," : "", (unsigned long)labH[i]);
@@ -1277,7 +1407,11 @@ static void handleLabJson() {
            (unsigned long)s.tHist[1], (unsigned long)s.tHist[2], (unsigned long)s.tHist[3], (unsigned long)s.tHist[4],
            (unsigned long)s.tHist[5], (unsigned long)s.tHist[6]);
   }
-  labOut("],\"hist_names\":[\"lt20\",\"20_25\",\"25_33\",\"33_45\",\"45_100\",\"ge100\",\"none\"]}");
+  labOut("]");
+  labStratJson();
+  labOut(",\"pc\":[%lu,%lu,%lu,%lu]", (unsigned long)labPc[0], (unsigned long)labPc[1], (unsigned long)labPc[2],
+         (unsigned long)labPc[3]);
+  labOut(",\"hist_names\":[\"lt20\",\"20_25\",\"25_33\",\"33_45\",\"45_100\",\"ge100\",\"none\"]}");
   labEnd();
 }
 
@@ -1355,6 +1489,14 @@ static void labArgs(LabParams& p) {
   v = g("preset", p.preset);  p.preset = (uint8_t)labClampL(v, 0, 3);
   v = g("sp", p.stepPings);   p.stepPings = (uint16_t)labClampL(v, 20, 500);
   v = g("min", p.minutes);    p.minutes = (uint16_t)labClampL(v, 1, 120);
+  v = g("strat", p.strat);    p.strat = (uint8_t)labClampL(v, 0, LS_KALMAN);
+  v = g("pull", p.pull);      p.pull = (uint8_t)labClampL(v, 0, 2);
+  v = g("minc", p.minCm);     p.minCm = (uint8_t)labClampL(v, 0, 250);
+  v = g("maxc", p.maxCm);     p.maxCm = (uint8_t)labClampL(v, 1, 250);
+  v = g("k", p.kValid);       p.kValid = (uint8_t)labClampL(v, 1, 50);
+  v = g("tol", p.tolCm);      p.tolCm = (uint8_t)labClampL(v, 1, 50);
+  v = g("ema", p.emaPct);     p.emaPct = (uint8_t)labClampL(v, 1, 100);
+  v = g("jump", p.jumpCm);    p.jumpCm = (uint8_t)labClampL(v, 1, 100);
   labClamp(p);
 }
 static void labReply(int code, const char* msg) {
@@ -1401,7 +1543,7 @@ static const char LAB_HTML[] PROGMEM = R"LABPAGE(<!doctype html><html><head><met
 <title>Tank echo lab</title><style>body{font-family:sans-serif;margin:8px;max-width:760px}input,select{width:7em}td{padding:2px 4px;font-size:14px}
 button{margin:2px}#h span{display:inline-block;background:#48c;vertical-align:bottom;width:12px;margin-right:2px}#h{height:82px;border-bottom:1px solid #999}
 pre{font-size:12px;background:#f4f4f4;padding:4px;overflow-x:auto}#st{font-weight:bold;margin:4px 0}.n{color:#666;font-size:12px}</style></head><body>
-<h3>Tank echo lab (fix8)</h3><div id=st>loading...</div>
+<h3>Tank echo lab (fix9)</h3><div id=st>loading...</div>
 <table>
 <tr><td>Ping gap ms (0 = next ping as soon as the echo is over)<td><input id=gap type=number><td class=n>0 or 18-2000
 <tr><td>Trigger pulse width &micro;s<td><input id=trig type=number><td class=n>10-1000
@@ -1415,7 +1557,19 @@ pre{font-size:12px;background:#f4f4f4;padding:4px;overflow-x:auto}#st{font-weigh
 <tr><td>Echo capture<td><select id=cap><option value=0>first pulse only<option value=1>all edges (2nd/3rd pulse)<option value=2>pulseIn (old method)</select>
 <tr><td>Preset (overrides gap/temp/idle)<td><select id=preset><option value=0>manual (values above)<option value=1>gap sweep<option value=2>temperature-read policy<option value=3>first ping after idle</select>
 <tr><td>Pings per preset step / time limit min<td><input id=sp type=number> <input id=min type=number><td class=n>20-500 / 1-120
+<tr><td>Strategy after the batch<td><select id=strat><option value=0>none (fix8)<option value=1>NewPing ping_median<option value=2>collect K valid, median<option value=3>two batches agree<option value=4>median + EMA<option value=5>jump reject<option value=6>1D Kalman</select>
+<tr><td>ECHO input<td><select id=pull><option value=0>plain input<option value=1>pull-up<option value=2>pull-down</select>
+<tr><td>Valid range gate min / max cm<td><input id=minc type=number> <input id=maxc type=number><td class=n>0-250 / 1-250
+<tr><td>K valid / agree tol cm / EMA % / max jump cm<td><input id=k type=number> <input id=tol type=number> <input id=ema type=number> <input id=jump type=number>
 </table>
+<div>Project presets: <button onclick="pj({gap:29,trig:10,n:9,filt:1,strat:1,minc:0,maxc:120,win:30000})">NewPing median 9</button>
+<button onclick="pj({gap:100,trig:20,n:50,k:25,strat:2,minc:0,maxc:120,win:40000})">25 valid of 50 @100 ms</button>
+<button onclick="pj({gap:60,trig:12,n:5,filt:1,strat:1,minc:25,maxc:160,win:45000})">SR04M gauge: 12 us, 60 ms, gate 25</button>
+<button onclick="pj({gap:60,trig:10,n:5,filt:1,strat:1,minc:25,maxc:250,win:30000})">ESPHome median 5</button>
+<button onclick="pj({gap:60,trig:20,n:5,filt:1,strat:4,ema:30,minc:18,maxc:115,win:30000})">AquaSync median+EMA</button>
+<button onclick="pj({gap:100,trig:15,n:1,filt:0,strat:3,tol:1,minc:0,maxc:120,win:40000})">Two agree, 15 us</button>
+<button onclick="pj({gap:60,trig:20,n:5,filt:1,strat:5,jump:10,tol:2,minc:0,maxc:120})">Jump reject</button>
+<button onclick="pj({gap:60,trig:20,n:5,filt:1,strat:6,minc:0,maxc:120})">Kalman</button></div>
 <div class=n>Sensor power-cycle: not possible, the JSN VCC is wired to the board 5V pin (no GPIO switch).</div>
 <button onclick=ap()><b>Apply (start lab)</b></button><button onclick="po('/lab/stop')">Back to normal mode</button>
 <button onclick=pr(1)>Preset: gap sweep</button><button onclick=pr(2)>Preset: temp read</button><button onclick=pr(3)>Preset: idle first ping</button><br>
@@ -1428,7 +1582,8 @@ pre{font-size:12px;background:#f4f4f4;padding:4px;overflow-x:auto}#st{font-weigh
 <div class=n>Histogram of readings since Apply: 5 cm bins 0-120 cm, last bar = no echo (hover for count)</div><div id=h></div><div id=hl class=n></div>
 <pre id=l></pre>
 <script>
-var F=['gap','trig','win','blank','n','filt','temp','toff','tev','idle','cap','preset','sp','min'],filled=0;
+var F=['gap','trig','win','blank','n','filt','temp','toff','tev','idle','cap','preset','sp','min','strat','pull','minc','maxc','k','tol','ema','jump'],filled=0;
+function pj(o){$('preset').value=0;$('blank').value=0;$('temp').value=0;$('idle').value=0;$('cap').value=1;for(var k in o)$(k).value=o[k];ap()}
 function $(i){return document.getElementById(i)}
 function q(){return F.map(function(k){return k+'='+encodeURIComponent($(k).value)}).join('&')}
 function po(u){$('m').textContent='...';return fetch(u,{method:'POST'}).then(function(r){return r.json()}).then(function(j){$('m').textContent=j.msg;fill(j.p);tick()}).catch(function(e){$('m').textContent='error '+e})}
@@ -1448,7 +1603,7 @@ var mx=1;j.h.forEach(function(v){if(v>mx)mx=v});
 $('h').innerHTML=j.h.map(function(v,i){return '<span title="'+(i<24?(i*5)+'-'+(i*5+5)+' cm':'no echo')+': '+v+'" style="height:'+Math.round(80*v/mx)+'px;'+(i==24?'background:#999':'')+'"></span>'}).join('');
 var top=[];j.h.forEach(function(v,i){if(v)top.push([v,i])});top.sort(function(a,b){return b[0]-a[0]});
 $('hl').textContent='top bins: '+top.slice(0,5).map(function(t){return (t[1]<24?(t[1]*5)+'-'+(t[1]*5+5)+'cm':'none')+' x'+t[0]}).join(', ');
-var t='params now: '+JSON.stringify(j.p)+'\npulses per ping 0/1/2/3+: '+j.pc.join(' / ')+'\nbatch results (cm, newest last): '+j.batch.map(function(v){return v<0?'--':v}).join(' ')+
+var S=j.s,t='strategy: pings '+S.pn+' (22cm '+S.p22+', 26-28cm '+S.p27+', gate close/far '+S.close+'/'+S.far+', no echo '+S.noecho+') | outputs '+S.out+' ok / '+S.fail+' fail (22cm '+S.o22+', 26-28cm '+S.o27+') last: '+S.last.map(function(v){return v<0?'--':v}).join(' ')+'\n'+'params now: '+JSON.stringify(j.p)+'\npulses per ping 0/1/2/3+: '+j.pc.join(' / ')+'\nbatch results (cm, newest last): '+j.batch.map(function(v){return v<0?'--':v}).join(' ')+
 '\n\nnewest pings (rise/fall = us after TRIG; width/58.2 = cm):\n  seq    cm  pulses  rise1 fall1  rise2 fall2  rise3 fall3  gap_ms flags\n';
 j.last.forEach(function(r){t+=r.map(function(v,i){return (v<0&&i!=1?'-':v<0?'--':v)}).join('  ')+'\n'});
 t+='flags: 1 temp-before, 2 temp-in-window, 4 after-idle, 8 >8 edges, 16 no-echo, 32 echo-high-at-trigger, 64 temp-in-gap, 128 first-of-step';
