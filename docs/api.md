@@ -105,8 +105,36 @@ HTML setup page. Since fix6 it is streamed in 1 KB chunks.
 Off at every boot, nothing is stored. `POST /lab?mode=N[&n=60][&min=15]` starts, `mode=0` stops (also console `LAB N`). Modes: 1 gap sweep (min, 25, 40, 60, 80, 100, 200, 500 ms), 2 board-temperature read policy at 80 ms (none, right before the ping, mid-gap, before + 10 ms pause; plus 200 ms before), 3 first ping after 1 s / 2 s / 5 s of silence. `n` = pings per step (x5 for mode 2), `min` = time limit (max 60). Every ECHO edge is time-stamped by interrupt, so a second pulse shows as `rise2`.
 
 - `GET /api/lab`: state, heap, per-step histograms (lt20, 20_25, 25_33, 33_45, 45_100, ge100, none) and the same for pings less than 100 ms after a temperature read. About 2 KB, streamed.
-- `GET /api/lab.csv?from=SEQ`: last 320 pings (about 25 KB max, streamed). Columns `seq,run,step,gap_us,pre,rise1,fall1,w1,cm1,rise2,fall2,edges,since_temp_us,temp_us,flags`. Flags: 1 temp read right before, 2 temp read inside the window, 4 first ping after idle, 8 more than 8 edges, 16 ASAP step saw no echo in 30 ms, 32 first edge was a fall, 128 first ping of a step.
+- `GET /api/lab.csv?from=SEQ`: last 240 pings in fix8 (320 in fix7), streamed. Columns `seq,run,step,gap_us,pre,rise1,fall1,w1,cm1,rise2,fall2,edges,since_temp_us,temp_us,flags` (fix8 adds `read_cm,trig_us,rise3,fall3` at the end; `read_cm` = the reading after capture mode + blanking). Flags: 1 temp read right before, 2 temp read inside the window, 4 first ping after idle, 8 more than 8 edges, 16 ASAP step saw no echo in 30 ms, 32 first edge was a fall, 128 first ping of a step.
+- fix8 flag 64: a temperature read ran in the gap before this ping (temp "at offset" mode).
 - Auto-stop: heap_max < 40 KB or free < 60 KB, an OTA upload, the time limit, a reboot. While it runs `cm` is -1 and `fault` becomes 1 after 45 s (normal ranging is paused). `/api/status` shows `lab` and `lab_n`.
+
+
+### Echo lab web page (fix8)
+
+`GET /lab` opens a page (6.2 KB, served from flash) with live knobs; press Apply to (re)start the lab with them. Normal ranging is paused while the lab runs (cm -1, fault after 45 s).
+
+| Arg | Meaning | Bounds |
+|---|---|---|
+| `gap` | ping gap ms, 0 = next ping 0.5 ms after the echo is over (4 ms quiet) | 0 or 18-2000 |
+| `trig` | trigger pulse width us | 10-1000 |
+| `win` | listen window us per ping (capped by the gap; pulseIn timeout = min(win, 40000)) | 2000-120000 |
+| `blank` | ignore pulses shorter than this many cm (reading = first pulse >= blank) | 0-100 |
+| `n` | pings per batch | 1-50 |
+| `filt` | batch filter: 0 raw (last), 1 median, 2 mode of a 1 cm histogram | 0-2 |
+| `temp` | board-temperature read: 0 off, 1 right before the ping, 2 at `toff` ms after the trigger, 3 before + 10 ms pause | 0-3 |
+| `toff` / `tev` | temperature offset ms / at most one read every `tev` ms | 0-1000 / 100-10000 |
+| `idle` | silence before each batch ms (manual preset) | 0-10000 |
+| `cap` | 0 first pulse only (interrupt stops at its fall), 1 all edges (up to 8 edges, 3 pulses kept), 2 pulseIn (old blocking method) | 0-2 |
+| `preset` | 0 manual, 1 gap sweep, 2 temperature policy, 3 first ping after idle (presets override gap/temp/idle) | 0-3 |
+| `sp` / `min` | pings per preset step / time limit minutes | 20-500 / 1-120 |
+
+- `POST /lab/apply?<args>`: start with these values (not saved). Out-of-range values are clamped; the reply JSON shows what is used.
+- `POST /lab/stop`: back to normal mode.
+- `POST /lab/save?<args>&auto=0|1`: store the values in NVS namespace `lab` (never `cfg`). The lab starts after a reboot only when saved with `auto=1`.
+- `POST /lab/reset`: clear the `lab` namespace only, defaults back, lab stopped.
+- `GET /api/lab/live`: about 1.2-1.8 KB for 1 Hz polling: state, heap, params, pulses-per-ping counts, 5 cm histogram (25 bins, last = no echo), last 10 batch results, last 60 readings, last 8 pings `[seq,cm,pulses,rise1,fall1,rise2,fall2,rise3,fall3,gap_ms,flags]`.
+- No sensor power-cycle knob: the JSN-SR04T VCC is wired to the board 5V pin, no GPIO controls it.
 
 ### `GET /recovery` (also `GET /update`)
 

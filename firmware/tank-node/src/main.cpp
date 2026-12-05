@@ -17,11 +17,14 @@
 // Firmware version, shown in /api/status ("fw") and printed at boot.
 // fix7-lab = fix6-robust + switchable echo tests (console "LAB n" / POST /lab, off at boot),
 // see the "fix7 lab" block. Everything below about fix6 still applies.
+// fix8-lab = fix7 + web page GET /lab with live knobs (gap, trigger width, window, blanking,
+// batch/filter, temperature read, idle, capture mode, presets), live view, CSV, and
+// Save/Reset in NVS namespace "lab" (never "cfg"). Normal ranging at boot unless saved with auto.
 // fix6-robust = fix5-safe ranging (the fix2 code: pulseIn batches, 90/20, near gate
 // 25 cm) plus OTA safety: rollback after a failed health check, streamed web page,
 // /recovery page, POST /reboot, low-heap and loop/HTTP watchdogs.
 // The fix3/fix4 RMT diagnostic and gap sweep are NOT built in (git commit 70f3ef7).
-#define FW_VERSION "tank-2026.12.05-fix7-lab"
+#define FW_VERSION "tank-2026.12.05-fix8-lab"
 
 // Raw ping debug lines (every ping). Off by default. Turn on at runtime with
 // the console command "DEBUG 1" (USB or UART0) and off with "DEBUG 0".
@@ -672,22 +675,23 @@ static void handleReboot() {
 }
 
 // ---------------------------------------------------------------------------
-// fix7 lab: light, switchable echo tests (off at every boot; nothing persistent).
-// Question: when does the module answer ~22 cm (the blind-zone cut-off) and when does
-// a farther echo show up (36-39 cm in run 1, ~55 cm real water)?
-// Start: console "LAB n" or POST /lab?mode=n[&n=pings][&min=minutes]; stop: mode 0.
-//   1 gap sweep      : trigger gaps min(ASAP)/25/40/60/80/100/200/500 ms, no temperature read
-//   2 temperature    : 80 ms gap, board-temperature read none / right before the ping /
-//                      mid-gap / before + 10 ms pause (the old firmware did "before" every 2 s)
-//   3 first after idle: bursts of 6 pings at 80 ms, then 1 s / 2 s / 5 s of silence
-// Every ECHO edge is time-stamped by a GPIO interrupt (esp_timer), so a second pulse
-// (late echo) shows up as rise2/fall2. Ring = LAB_RING x 24 B in static RAM (7.5 KB),
-// no heap use. Read-only: GET /api/lab (summary), GET /api/lab.csv (ring, streamed).
-// Safety: auto-stop when heap_max < 40 KB or free < 60 KB, on OTA, after the time limit
-// (default 15 min), at reboot. While a test runs the display shows "--" and fault
-// (45 s), because the normal ranging is paused.
+// fix8 lab: echo lab with live knobs (web page GET /lab). Normal ranging at every boot,
+// unless Ajay explicitly saved the lab params with "start lab after reboot".
+// Physics: the JSN-SR04T answers each trigger with ONE high pulse whose width is the time
+// to the first echo its own receiver accepts (it has its own blanking/ring-down logic inside).
+// Knobs that can change what it reports: ping gap (late echoes of the previous ping /
+// transducer still ringing), trigger width, idle before a ping, temperature read timing
+// (bus/CPU noise right before the ping). Knobs that only change how WE look at it:
+// listen window, blanking, capture mode, batch size, filter.
+// There is no sensor power GPIO: JSN VCC comes from the ESP32-S3 5V pin (config.h,
+// docs/connections.md), so a power-cycle knob is not possible in firmware.
+// Engine: non-blocking state machine in loop(); a GPIO interrupt time-stamps the ECHO edges
+// (esp_timer). Blocking per ping = trigger width (<= 1 ms); only the "pulseIn" capture mode
+// blocks up to 40 ms (same as the old firmware). Static RAM only, no heap use.
+// Safety: auto-stop on heap_max < 40 KB or free < 60 KB, on OTA, at the time limit
+// (1-120 min). While it runs the display shows "--" + fault because ranging is paused.
 #ifndef LAB_RING
-#define LAB_RING 320
+#define LAB_RING 240
 #endif
 #ifndef LAB_PINGS
 #define LAB_PINGS 60
@@ -697,14 +701,92 @@ static void handleReboot() {
 #endif
 static const uint32_t LAB_HEAP_MAX_MIN = 40000;
 static const uint32_t LAB_HEAP_FREE_MIN = 60000;
-static const uint32_t LAB_WIN_CAP_US = 120000;  // capture window cap per ping
-enum { LT_NONE = 0, LT_BEFORE = 1, LT_MID = 2, LT_PAUSE = 3 };
+static const uint32_t LAB_PULSEIN_CAP_US = 40000;
+enum { LT_NONE = 0, LT_BEFORE = 1, LT_AT = 2, LT_PAUSE = 3 };
+enum { LCAP_FIRST = 0, LCAP_ALL = 1, LCAP_PULSEIN = 2 };
+enum { LF_RAW = 0, LF_MEDIAN = 1, LF_MODE = 2 };
+static const uint8_t LAB_PARAM_VER = 1;
+struct LabParams {
+  uint16_t gapMs;        // 0 = as soon as the echo is over, else 18..2000
+  uint16_t trigUs;       // 10..1000
+  uint32_t winUs;        // listen window 2000..120000 (pulseIn timeout = min(win, 40000))
+  uint16_t tempOffMs;    // LT_AT: ms after the trigger, 0..1000
+  uint16_t tempEveryMs;  // 100..10000
+  uint16_t idleMs;       // 0..10000 silence before each batch
+  uint16_t stepPings;    // 20..500 pings per preset step
+  uint16_t minutes;      // 1..120
+  uint8_t blankCm;       // 0..100: ignore pulses shorter than this
+  uint8_t batchN;        // 1..50
+  uint8_t filt;          // LF_*
+  uint8_t tempPos;       // LT_*
+  uint8_t capture;       // LCAP_*
+  uint8_t preset;        // 0 manual, 1 gap sweep, 2 temperature policy, 3 first ping after idle
+  uint8_t ver;
+};
+static LabParams labP;
+static void labDefaults(LabParams& p) {
+  p.gapMs = 80; p.trigUs = 20; p.winUs = 30000; p.tempOffMs = 30; p.tempEveryMs = 2000; p.idleMs = 0;
+  p.stepPings = LAB_PINGS; p.minutes = LAB_MAX_MIN; p.blankCm = 0; p.batchN = 5; p.filt = LF_MEDIAN;
+  p.tempPos = LT_NONE; p.capture = LCAP_ALL; p.preset = 0; p.ver = LAB_PARAM_VER;
+}
+static long labClampL(long v, long lo, long hi) { return v < lo ? lo : v > hi ? hi : v; }
+static void labClamp(LabParams& p) {
+  if (p.gapMs != 0) p.gapMs = (uint16_t)labClampL(p.gapMs, 18, 2000);
+  p.trigUs = (uint16_t)labClampL(p.trigUs, 10, 1000);
+  p.winUs = (uint32_t)labClampL((long)p.winUs, 2000, 120000);
+  p.tempOffMs = (uint16_t)labClampL(p.tempOffMs, 0, 1000);
+  p.tempEveryMs = (uint16_t)labClampL(p.tempEveryMs, 100, 10000);
+  p.idleMs = (uint16_t)labClampL(p.idleMs, 0, 10000);
+  p.stepPings = (uint16_t)labClampL(p.stepPings, 20, 500);
+  p.minutes = (uint16_t)labClampL(p.minutes, 1, 120);
+  p.blankCm = (uint8_t)labClampL(p.blankCm, 0, 100);
+  p.batchN = (uint8_t)labClampL(p.batchN, 1, 50);
+  if (p.filt > LF_MODE) p.filt = LF_MEDIAN;
+  if (p.tempPos > LT_PAUSE) p.tempPos = LT_NONE;
+  if (p.capture > LCAP_PULSEIN) p.capture = LCAP_ALL;
+  if (p.preset > 3) p.preset = 0;
+  p.ver = LAB_PARAM_VER;
+}
+// NVS namespace "lab" only (never "cfg"): key "p" = LabParams, "auto" = start at boot.
+static bool labHasSaved = false, labAuto = false;
+static void labLoadSaved() {
+  labDefaults(labP);
+  Preferences pr;
+  if (!pr.begin("lab", true)) return;  // namespace missing = never saved
+  LabParams t;
+  if (pr.getBytesLength("p") == sizeof(t) && pr.getBytes("p", &t, sizeof(t)) == sizeof(t) && t.ver == LAB_PARAM_VER) {
+    labClamp(t);
+    labP = t;
+    labHasSaved = true;
+    labAuto = pr.getUChar("auto", 0) != 0;
+  }
+  pr.end();
+}
+static bool labSaveParams(bool autoStart) {
+  Preferences pr;
+  if (!pr.begin("lab", false)) return false;
+  const bool ok = pr.putBytes("p", &labP, sizeof(labP)) == sizeof(labP) && pr.putUChar("auto", autoStart ? 1 : 0) == 1;
+  pr.end();
+  if (ok) { labHasSaved = true; labAuto = autoStart; }
+  return ok;
+}
+static bool labClearSaved() {
+  Preferences pr;
+  if (!pr.begin("lab", false)) return false;
+  const bool ok = pr.clear();  // clears only the "lab" namespace
+  pr.end();
+  labHasSaved = false;
+  labAuto = false;
+  labDefaults(labP);
+  return ok;
+}
+
 struct LabStep {
-  uint16_t gapMs;    // 0 = as soon as the echo is over (4 ms quiet + 0.5 ms), max 30 ms
+  uint16_t gapMs;
   uint8_t temp;
   uint8_t burst;     // 0 = no bursts; else pings per burst, then idleMs of silence
   uint16_t idleMs;
-  uint8_t mult;      // pings = n * mult
+  uint8_t mult;      // pings = stepPings * mult
   const char* name;
 };
 static const LabStep LAB1[] = {{0, LT_NONE, 0, 0, 1, "min"},   {25, LT_NONE, 0, 0, 1, "25"},   {40, LT_NONE, 0, 0, 1, "40"},
@@ -712,60 +794,76 @@ static const LabStep LAB1[] = {{0, LT_NONE, 0, 0, 1, "min"},   {25, LT_NONE, 0, 
                                {200, LT_NONE, 0, 0, 1, "200"}, {500, LT_NONE, 0, 0, 1, "500"}};
 static const LabStep LAB2[] = {{80, LT_NONE, 0, 0, 5, "80_notemp"},
                                {80, LT_BEFORE, 0, 0, 5, "80_before"},
-                               {80, LT_MID, 0, 0, 5, "80_mid"},
+                               {80, LT_AT, 0, 0, 5, "80_at_offset"},
                                {80, LT_PAUSE, 0, 0, 5, "80_pause10"},
                                {200, LT_BEFORE, 0, 0, 2, "200_before"}};
 static const LabStep LAB3[] = {{80, LT_NONE, 6, 1000, 1, "idle1s"}, {80, LT_NONE, 6, 2000, 1, "idle2s"}, {80, LT_NONE, 6, 5000, 1, "idle5s"}};
+static LabStep labManual = {80, LT_NONE, 0, 0, 1, "manual"};
 static const uint8_t LAB_FLAG_TEMP_BEFORE = 1;  // a temperature read ended right before this trigger
-static const uint8_t LAB_FLAG_TEMP_MID = 2;     // a temperature read ran inside this ping's window
-static const uint8_t LAB_FLAG_AFTER_IDLE = 4;   // first ping after the silence of an idle step
+static const uint8_t LAB_FLAG_TEMP_IN = 2;      // a temperature read ran inside this ping's window
+static const uint8_t LAB_FLAG_AFTER_IDLE = 4;   // first ping after an idle silence
 static const uint8_t LAB_FLAG_ISR_MORE = 8;     // more than 8 edges (only the first 8 kept)
-static const uint8_t LAB_FLAG_NOECHO_WIN = 16;  // ASAP step waited the full 30 ms
+static const uint8_t LAB_FLAG_NOECHO_WIN = 16;  // waited the full window, no edge at all
 static const uint8_t LAB_FLAG_PRE_FALL = 32;    // first edge was a fall (ECHO was high before)
-static const uint8_t LAB_FLAG_STEP_FIRST = 128; // first ping of a step: its gap is not representative
+static const uint8_t LAB_FLAG_TEMP_GAP = 64;    // a temperature read ran in the gap before this ping
+static const uint8_t LAB_FLAG_STEP_FIRST = 128; // first ping of a step/apply: gap not representative
 static const uint16_t LAB_NONE = 0xFFFF;
-struct LabRec {            // 24 bytes
+struct LabRec {            // 32 bytes
   uint32_t seq;
   uint32_t gapUs;          // trigger to previous trigger
-  uint16_t rise[2], fall[2];  // us after TRIG fell, LAB_NONE = none
-  uint16_t sinceTemp;      // 0.1 ms units since the last temperature read ended (0xFFFF = never / > 6.5 s)
-  uint16_t tempUs;         // duration of that read when it ended right before this trigger
+  uint16_t rise[3], fall[3];  // us after TRIG fell, LAB_NONE = none
+  uint16_t sinceTemp;      // 0.1 ms since the last temperature read ended (0xFFFF = never / > 6.5 s)
+  uint16_t tempUs;         // duration of the read that ended right before this trigger
+  uint16_t readCm10;       // the reading after capture mode + blanking, 0.1 cm, LAB_NONE = none
+  uint16_t trigUs;
   uint8_t step, flags, edges, pre;
 };
 struct LabStat {
   uint32_t n, multi, tN, gapN;
   uint64_t gapSum;
-  uint32_t hist[7];        // first echo: <20, 20-25, 25-33, 33-45, 45-100, >=100 cm, no echo
+  uint32_t hist[7];        // reading: <20, 20-25, 25-33, 33-45, 45-100, >=100 cm, none
   uint32_t tHist[7];       // same, only pings < 100 ms after a temperature read
 };
 static LabRec labRing[LAB_RING];
 static LabStat labStats[8];
+static uint32_t labH[25];        // live: 5 cm bins 0..120 cm, [24] = none
+static uint32_t labPc[4];        // live: pulses per ping 0 / 1 / 2 / 3+
+static uint16_t labBatchRing[10];  // last batch results, 0.1 cm, LAB_NONE = none
+static uint8_t labBatchHead = 0, labBatchCount = 0;
+static float labBatchVals[50];
+static uint8_t labBatchValN = 0, labBatchPings = 0;
 static uint8_t labRun = 0;
-static uint16_t labN = LAB_PINGS;
 static uint8_t labStep = 0;
 static uint16_t labInStep = 0;
 static uint8_t labBurstCnt = 0;
 static uint32_t labDeadline = 0;
 static const char* labReason = "never started";
 static volatile bool labArmed = false;
+static volatile bool labFirstOnly = false;
+static volatile bool labSeenRise = false;
 static volatile uint8_t labEdgeN = 0;
 static volatile uint8_t labEdgeLv = 0;
 static volatile uint32_t labEdgeT[8];
 static volatile uint32_t labLastEdge = 0;
 static volatile uint8_t labLastLv = 0;
 static bool labPend = false;
-static uint32_t labTrigUs = 0, labFallUs = 0, labNextUs = 0, labLastTrigUs = 0;
+static uint32_t labTrigUs = 0, labFallUs = 0, labNextUs = 0, labLastTrigUs = 0, labPulseInUs = 0;
 static uint32_t labLastTempEnd = 0, labLastTempMs = 0;
-static bool labTempEver = false, labMidDone = false, labPauseWait = false, labIdleNext = false, labStepNew = true;
-static uint8_t labPendFlags = 0, labPre = 0;
+static bool labTempEver = false, labAtDone = false, labPauseWait = false, labIdleNext = false, labStepNew = true;
+static uint8_t labPendFlags = 0, labPre = 0, labGapFlags = 0;
 static uint16_t labPendTempUs = 0;
 static uint32_t labStepGapUs = 0;
 
-static const LabStep* labSteps(uint8_t mode, int* n) {
-  if (mode == 1) { *n = sizeof(LAB1) / sizeof(LAB1[0]); return LAB1; }
-  if (mode == 2) { *n = sizeof(LAB2) / sizeof(LAB2[0]); return LAB2; }
-  *n = sizeof(LAB3) / sizeof(LAB3[0]);
-  return LAB3;
+static const LabStep* labSteps(uint8_t preset, int* n) {
+  if (preset == 1) { *n = sizeof(LAB1) / sizeof(LAB1[0]); return LAB1; }
+  if (preset == 2) { *n = sizeof(LAB2) / sizeof(LAB2[0]); return LAB2; }
+  if (preset == 3) { *n = sizeof(LAB3) / sizeof(LAB3[0]); return LAB3; }
+  labManual.gapMs = labP.gapMs;
+  labManual.temp = labP.tempPos;
+  labManual.burst = labP.idleMs ? labP.batchN : 0;
+  labManual.idleMs = labP.idleMs;
+  *n = 1;
+  return &labManual;
 }
 
 static void IRAM_ATTR labIsr() {
@@ -780,6 +878,8 @@ static void IRAM_ATTR labIsr() {
   if (n < 255) labEdgeN = (uint8_t)(n + 1);
   labLastEdge = t;
   labLastLv = lv;
+  if (lv) labSeenRise = true;
+  else if (labFirstOnly && labSeenRise) labArmed = false;  // first pulse only: stop at its fall
 }
 
 static int labBucket(uint32_t us) {
@@ -794,28 +894,26 @@ static int labBucket(uint32_t us) {
 }
 
 static void labStop(const char* why) {
+  labReason = why;
   if (!labMode) return;
   labArmed = false;
   detachInterrupt(PIN_ECHO);
   labMode = 0;
   labPend = false;
-  labReason = why;
   lastAccept = 0;  // normal ranging starts from scratch: "--" until it has a valid batch
   LOG("LAB stopped (%s): %lu pings, heap free %lu block %lu\n", why, (unsigned long)(labSeq - labStartSeq),
       (unsigned long)ESP.getFreeHeap(), (unsigned long)ESP.getMaxAllocHeap());
 }
 
-static bool labStart(uint8_t mode, uint16_t n, uint16_t minutes, const char** err) {
-  if (mode == 0) {
-    labStop("stopped by request");
-    return true;
-  }
-  if (mode > 3) { *err = "mode 0-3"; return false; }
+static bool labStartP(const char* why, const char** err) {
   if (otaActive) { *err = "OTA running"; return false; }
   if (ESP.getMaxAllocHeap() < LAB_HEAP_MAX_MIN || ESP.getFreeHeap() < LAB_HEAP_FREE_MIN) { *err = "heap too low"; return false; }
   if (labMode) labStop("restarted");
-  labN = n < 20 ? 20 : n > 500 ? 500 : n;
+  labClamp(labP);
   memset(labStats, 0, sizeof(labStats));
+  memset(labH, 0, sizeof(labH));
+  memset(labPc, 0, sizeof(labPc));
+  labBatchHead = labBatchCount = labBatchValN = labBatchPings = 0;
   labRun++;
   labStartSeq = labSeq;
   labStep = 0;
@@ -823,26 +921,76 @@ static bool labStart(uint8_t mode, uint16_t n, uint16_t minutes, const char** er
   labBurstCnt = 0;
   labPend = false;
   labStepNew = true;
-  labIdleNext = false;
+  labIdleNext = labP.preset == 0 && labP.idleMs > 0;  // manual idle: the first batch also waits
   labPauseWait = false;
+  labGapFlags = 0;
   labLastTrigUs = 0;
+  labFirstOnly = labP.capture == LCAP_FIRST;
   labLastTempMs = millis();
   sampleBoardTemp();  // install the sensor now, so the first timed read is not slow
   labLastTempEnd = (uint32_t)esp_timer_get_time();
   labTempEver = true;
-  labDeadline = millis() + (uint32_t)(minutes ? minutes : LAB_MAX_MIN) * 60000u;
-  labNextUs = (uint32_t)esp_timer_get_time() + 50000;
-  labReason = "running";
+  labDeadline = millis() + (uint32_t)labP.minutes * 60000u;
+  labNextUs = (uint32_t)esp_timer_get_time() + 50000 + (labIdleNext ? (uint32_t)labP.idleMs * 1000u : 0);
+  labReason = why;
   attachInterrupt(PIN_ECHO, labIsr, CHANGE);
-  labMode = mode;
+  labMode = 1;
   smoothCm = NAN;
   readingStable = false;
-  LOG("LAB mode %u started: %u pings per step, %u min max\n", (unsigned)mode, (unsigned)labN,
-      (unsigned)(minutes ? minutes : LAB_MAX_MIN));
+  LOG("LAB started (%s): preset %u gap %u trig %u win %lu blank %u n %u filt %u temp %u idle %u cap %u, %u min\n", why,
+      (unsigned)labP.preset, (unsigned)labP.gapMs, (unsigned)labP.trigUs, (unsigned long)labP.winUs, (unsigned)labP.blankCm,
+      (unsigned)labP.batchN, (unsigned)labP.filt, (unsigned)labP.tempPos, (unsigned)labP.idleMs, (unsigned)labP.capture,
+      (unsigned)labP.minutes);
   return true;
 }
 
-static void labFinalize(const LabStep& st, uint32_t nowUs) {
+// fix7 compatibility: mode 0 stop, 1..3 = preset with the current params
+static bool labStart(uint8_t mode, uint16_t n, uint16_t minutes, const char** err) {
+  if (mode == 0) { labStop("stopped by request"); return true; }
+  if (mode > 3) { *err = "mode 0-3"; return false; }
+  labP.preset = mode;
+  labP.stepPings = n;
+  labP.minutes = minutes ? minutes : LAB_MAX_MIN;
+  return labStartP("preset", err);
+}
+
+static int labCmpF(const void* a, const void* b) {
+  const float x = *(const float*)a, y = *(const float*)b;
+  return x < y ? -1 : x > y ? 1 : 0;
+}
+static void labBatchPush(float cm) {
+  if (!isnan(cm) && labBatchValN < 50) labBatchVals[labBatchValN++] = cm;
+  if (++labBatchPings < labP.batchN) return;
+  float v = NAN;
+  if (labBatchValN) {
+    if (labP.filt == LF_RAW) {
+      v = labBatchVals[labBatchValN - 1];
+    } else {
+      qsort(labBatchVals, labBatchValN, sizeof(float), labCmpF);
+      if (labP.filt == LF_MEDIAN) {
+        v = labBatchVals[labBatchValN / 2];
+      } else {  // mode of a 1 cm histogram: the most common bin, then the mean inside it
+        int best = 0, bestN = 0;
+        for (int i = 0; i < labBatchValN;) {
+          int j = i;
+          const int bin = (int)labBatchVals[i];
+          while (j < labBatchValN && (int)labBatchVals[j] == bin) j++;
+          if (j - i > bestN) { bestN = j - i; best = i; }
+          i = j;
+        }
+        float s = 0;
+        for (int k = best; k < best + bestN; k++) s += labBatchVals[k];
+        v = s / bestN;
+      }
+    }
+  }
+  labBatchRing[labBatchHead] = isnan(v) ? LAB_NONE : (uint16_t)(v * 10 + 0.5f);
+  labBatchHead = (uint8_t)((labBatchHead + 1) % 10);
+  if (labBatchCount < 10) labBatchCount++;
+  labBatchValN = labBatchPings = 0;
+}
+
+static void labFinalize(const LabStep& st, uint32_t nowUs, uint32_t winUs) {
   labArmed = false;
   LabRec r;
   memset(&r, 0, sizeof(r));
@@ -851,7 +999,8 @@ static void labFinalize(const LabStep& st, uint32_t nowUs) {
   r.flags = labPendFlags;
   r.pre = labPre;
   r.gapUs = labStepGapUs;
-  r.rise[0] = r.rise[1] = r.fall[0] = r.fall[1] = LAB_NONE;
+  r.trigUs = labP.trigUs;
+  for (int k = 0; k < 3; k++) r.rise[k] = r.fall[k] = LAB_NONE;
   r.tempUs = labPendTempUs;
   const uint8_t cnt = labEdgeN;
   const uint8_t n = cnt < 8 ? cnt : 8;
@@ -863,31 +1012,49 @@ static void labFinalize(const LabStep& st, uint32_t nowUs) {
     if (rel > 65534) rel = 65534;
     if ((labEdgeLv >> i) & 1u) {
       pi++;
-      if (pi < 2) r.rise[pi] = (uint16_t)rel;
-    } else if (pi >= 0 && pi < 2 && r.fall[pi] == LAB_NONE) {
+      if (pi < 3) r.rise[pi] = (uint16_t)rel;
+    } else if (pi >= 0 && pi < 3 && r.fall[pi] == LAB_NONE) {
       r.fall[pi] = (uint16_t)rel;
     } else if (pi < 0) {
       r.flags |= LAB_FLAG_PRE_FALL;
     }
   }
-  if (st.gapMs == 0 && nowUs - labTrigUs >= 30000 && !cnt) r.flags |= LAB_FLAG_NOECHO_WIN;
+  uint32_t pulses = (uint32_t)(pi + 1);
+  if (cnt > 8) pulses += (cnt - 8) / 2;
+  labPc[pulses > 3 ? 3 : pulses]++;
+  if (!cnt && nowUs - labTrigUs >= winUs) r.flags |= LAB_FLAG_NOECHO_WIN;
   const uint32_t sinceTemp = labTempEver ? (labTrigUs - labLastTempEnd) : 0xFFFFFFFFu;
   r.sinceTemp = sinceTemp / 100 > 0xFFFE ? 0xFFFF : (uint16_t)(sinceTemp / 100);
-  const uint32_t w1 = (r.rise[0] != LAB_NONE && r.fall[0] != LAB_NONE) ? (uint32_t)(r.fall[0] - r.rise[0]) : 0;
-  rawCm = w1 ? w1 / 58.2f : NAN;
+  // the reading: capture mode + blanking
+  const uint32_t blankUs = (uint32_t)(labP.blankCm * 58.2f);
+  uint32_t w = 0;
+  if (labP.capture == LCAP_PULSEIN) {
+    if (labPulseInUs && labPulseInUs >= blankUs) w = labPulseInUs;
+  } else {
+    for (int k = 0; k < 3; k++) {
+      if (r.rise[k] == LAB_NONE || r.fall[k] == LAB_NONE) break;
+      const uint32_t wk = (uint32_t)(r.fall[k] - r.rise[k]);
+      if (wk && wk >= blankUs) { w = wk; break; }
+    }
+  }
+  const float cm = w ? w / 58.2f : NAN;
+  r.readCm10 = w ? (uint16_t)(cm * 10 + 0.5f) : LAB_NONE;
+  rawCm = cm;
+  labH[w ? (cm >= 120 ? 23 : (int)(cm / 5)) : 24]++;
+  labBatchPush(cm);
   labRing[labSeq % LAB_RING] = r;
   labSeq++;
-  LabStat& s = labStats[labStep];
+  LabStat& s = labStats[labStep < 8 ? labStep : 7];
   s.n++;
-  if (cnt > 2) s.multi++;
+  if (pulses > 1) s.multi++;
   if (!(r.flags & LAB_FLAG_STEP_FIRST) && r.gapUs) {
     s.gapSum += r.gapUs;
     s.gapN++;
   }
-  s.hist[labBucket(w1)]++;
+  s.hist[labBucket(w)]++;
   if (r.sinceTemp != 0xFFFF && r.sinceTemp < 1000) {
     s.tN++;
-    s.tHist[labBucket(w1)]++;
+    s.tHist[labBucket(w)]++;
   }
 }
 
@@ -895,22 +1062,29 @@ static void labTrigger(uint32_t nowUs, uint8_t flags, uint16_t tempUs) {
   labPre = digitalRead(PIN_ECHO) == HIGH ? 1 : 0;
   labEdgeN = 0;
   labEdgeLv = 0;
+  labSeenRise = false;
   labLastEdge = nowUs;
   labLastLv = labPre;
+  labPulseInUs = 0;
   labArmed = true;
   labTrigUs = (uint32_t)esp_timer_get_time();
   digitalWrite(PIN_TRIG, HIGH);
-  delayMicroseconds(20);
+  delayMicroseconds(labP.trigUs);  // <= 1000 us (bounded)
   digitalWrite(PIN_TRIG, LOW);
   labFallUs = (uint32_t)esp_timer_get_time();
   labStepGapUs = labLastTrigUs ? labTrigUs - labLastTrigUs : 0;
   labLastTrigUs = labTrigUs;
-  labPendFlags = flags | (labStepNew ? LAB_FLAG_STEP_FIRST : 0) | (labIdleNext ? LAB_FLAG_AFTER_IDLE : 0);
+  labPendFlags = flags | labGapFlags | (labStepNew ? LAB_FLAG_STEP_FIRST : 0) | (labIdleNext ? LAB_FLAG_AFTER_IDLE : 0);
+  labGapFlags = 0;
   labPendTempUs = tempUs;
   labStepNew = false;
   labIdleNext = false;
-  labMidDone = false;
+  labAtDone = false;
   labPend = true;
+  if (labP.capture == LCAP_PULSEIN) {  // old method: blocks up to min(window, 40 ms)
+    const uint32_t to = labP.winUs < LAB_PULSEIN_CAP_US ? labP.winUs : LAB_PULSEIN_CAP_US;
+    labPulseInUs = pulseIn(PIN_ECHO, HIGH, to);
+  }
 }
 
 static void labService(uint32_t nowMs) {
@@ -923,29 +1097,29 @@ static void labService(uint32_t nowMs) {
     if ((int32_t)(nowMs - labDeadline) >= 0) { labStop("time limit"); return; }
   }
   int ns = 0;
-  const LabStep* steps = labSteps(labMode, &ns);
+  const LabStep* steps = labSteps(labP.preset, &ns);
   if (labStep >= ns) labStep = 0;
   const LabStep& st = steps[labStep];
   const uint32_t nowUs = (uint32_t)esp_timer_get_time();
+  // temperature read at an offset after the trigger (inside the window or in the gap)
+  if (st.temp == LT_AT && !labAtDone && labLastTrigUs && nowUs - labLastTrigUs >= (uint32_t)labP.tempOffMs * 1000u &&
+      nowMs - labLastTempMs >= labP.tempEveryMs) {
+    labAtDone = true;
+    labLastTempMs = nowMs;
+    sampleBoardTemp();
+    labLastTempEnd = (uint32_t)esp_timer_get_time();
+    if (labPend) labPendFlags |= LAB_FLAG_TEMP_IN;
+    else labGapFlags |= LAB_FLAG_TEMP_GAP;
+    return;
+  }
   if (labPend) {
     const uint32_t el = nowUs - labTrigUs;
-    if (st.temp == LT_MID && !labMidDone && el >= 30000 && nowMs - labLastTempMs >= 2000) {
-      labMidDone = true;
-      labLastTempMs = nowMs;
-      sampleBoardTemp();
-      labLastTempEnd = (uint32_t)esp_timer_get_time();
-      labPendFlags |= LAB_FLAG_TEMP_MID;
-      return;
-    }
-    bool done;
-    if (st.gapMs == 0) {
-      const bool rose = labEdgeN > 0;
-      done = el >= 30000 || (rose && !labLastLv && nowUs - labLastEdge >= 4000);
-    } else {
-      done = el >= (uint32_t)st.gapMs * 1000u || el >= LAB_WIN_CAP_US;
-    }
+    uint32_t win = labP.winUs;
+    if (st.gapMs && (uint32_t)st.gapMs * 1000u < win) win = (uint32_t)st.gapMs * 1000u;
+    bool done = el >= win;
+    if (!done && st.gapMs == 0) done = labEdgeN > 0 && !labLastLv && nowUs - labLastEdge >= 4000;
     if (!done) return;
-    labFinalize(st, nowUs);
+    labFinalize(st, nowUs, win);
     labPend = false;
     labInStep++;
     uint16_t idleAfter = 0;
@@ -957,9 +1131,10 @@ static void labService(uint32_t nowMs) {
         labIdleNext = true;
       }
     }
-    if (st.gapMs == 0) labNextUs = nowUs + 500;
-    else labNextUs = labTrigUs + (uint32_t)(idleAfter ? idleAfter : st.gapMs) * 1000u;
-    if (labInStep >= (uint32_t)labN * st.mult) {
+    if (idleAfter) labNextUs = nowUs + (uint32_t)idleAfter * 1000u;
+    else if (st.gapMs == 0) labNextUs = nowUs + 500;
+    else labNextUs = labTrigUs + (uint32_t)st.gapMs * 1000u;
+    if (labP.preset && labInStep >= (uint32_t)labP.stepPings * st.mult) {
       const uint8_t doneIdx = labStep;
       labInStep = 0;
       labStep = (uint8_t)(labStep + 1 >= ns ? 0 : labStep + 1);
@@ -973,11 +1148,10 @@ static void labService(uint32_t nowMs) {
     }
     return;
   }
-  // idle: trigger when due
   if ((int32_t)(nowUs - labNextUs) < 0) return;
   uint8_t flags = 0;
   uint16_t tempUs = 0;
-  if ((st.temp == LT_BEFORE || st.temp == LT_PAUSE) && !labPauseWait && nowMs - labLastTempMs >= 2000) {
+  if ((st.temp == LT_BEFORE || st.temp == LT_PAUSE) && !labPauseWait && nowMs - labLastTempMs >= labP.tempEveryMs) {
     labLastTempMs = nowMs;
     const uint32_t t0 = (uint32_t)esp_timer_get_time();
     sampleBoardTemp();
@@ -987,7 +1161,7 @@ static void labService(uint32_t nowMs) {
     if (st.temp == LT_PAUSE) {
       labPauseWait = true;
       labNextUs = labLastTempEnd + 10000;
-      labPendTempUs = tempUs;  // carried to the trigger below
+      labPendTempUs = tempUs;
       return;
     }
   }
@@ -999,30 +1173,100 @@ static void labService(uint32_t nowMs) {
   labTrigger(nowUs, flags, tempUs);
 }
 
+static ChunkOut labCo;
 static void labOut(const char* fmt, ...) {
   char b[400];
   va_list ap;
   va_start(ap, fmt);
   vsnprintf(b, sizeof(b), fmt, ap);
   va_end(ap);
-  ChunkOut o;
-  o.add(b, strlen(b));
-  o.flush();
+  labCo.add(b, strlen(b));  // buffered: one 1 KB chunk at a time, flushed by labEnd()
+}
+static void labEnd() {
+  labCo.flush();
+  server.sendContent("");
+}
+static void labU16(const char* sep, uint16_t v) {  // 0.1 cm value as cm, -1 = none
+  if (v == LAB_NONE) labOut("%s-1", sep);
+  else labOut("%s%u.%u", sep, (unsigned)(v / 10), (unsigned)(v % 10));
+}
+static void labParamsJson() {
+  labOut("{\"gap\":%u,\"trig\":%u,\"win\":%lu,\"blank\":%u,\"n\":%u,\"filt\":%u,\"temp\":%u,\"toff\":%u,\"tev\":%u,"
+         "\"idle\":%u,\"cap\":%u,\"preset\":%u,\"sp\":%u,\"min\":%u}",
+         (unsigned)labP.gapMs, (unsigned)labP.trigUs, (unsigned long)labP.winUs, (unsigned)labP.blankCm, (unsigned)labP.batchN,
+         (unsigned)labP.filt, (unsigned)labP.tempPos, (unsigned)labP.tempOffMs, (unsigned)labP.tempEveryMs, (unsigned)labP.idleMs,
+         (unsigned)labP.capture, (unsigned)labP.preset, (unsigned)labP.stepPings, (unsigned)labP.minutes);
 }
 
-// GET /api/lab: state, heap, per-step totals since the test started. About 2 KB.
+// GET /api/lab/live: small live view for the /lab page (about 1.2-1.8 KB), streamed.
+static void handleLabLive() {
+  server.setContentLength(CONTENT_LENGTH_UNKNOWN);
+  server.send(200, "application/json", "");
+  int ns = 0;
+  const LabStep* steps = labSteps(labP.preset, &ns);
+  labOut("{\"on\":%u,\"run\":%u,\"reason\":\"%s\",\"step\":\"%s\",\"n\":%lu,\"seq\":%lu,\"left_s\":%ld,\"heap\":%lu,"
+         "\"heap_max\":%lu,\"min_free\":%lu,\"saved\":%u,\"auto\":%u,\"p\":",
+         (unsigned)labMode, (unsigned)labRun, labReason, labMode ? steps[labStep < ns ? labStep : 0].name : "-",
+         (unsigned long)(labSeq - labStartSeq), (unsigned long)labSeq,
+         labMode ? (long)((int32_t)(labDeadline - millis()) / 1000) : 0L, (unsigned long)ESP.getFreeHeap(),
+         (unsigned long)ESP.getMaxAllocHeap(), (unsigned long)ESP.getMinFreeHeap(), (unsigned)labHasSaved, (unsigned)labAuto);
+  labParamsJson();
+  labOut(",\"pc\":[%lu,%lu,%lu,%lu],\"h\":[", (unsigned long)labPc[0], (unsigned long)labPc[1], (unsigned long)labPc[2],
+         (unsigned long)labPc[3]);
+  for (int i = 0; i < 25; i++) labOut("%s%lu", i ? "," : "", (unsigned long)labH[i]);
+  labOut("],\"batch\":[");
+  for (int i = 0; i < labBatchCount; i++) {
+    const int idx = (labBatchHead + 10 - labBatchCount + i) % 10;
+    labU16(i ? "," : "", labBatchRing[idx]);
+  }
+  labOut("],\"cm\":[");
+  const uint32_t newest = labSeq;
+  uint32_t from = newest > 60 ? newest - 60 : 0;
+  if (from < labStartSeq) from = labStartSeq;
+  bool first = true;
+  for (uint32_t q = from; q < newest; q++) {
+    const LabRec& r = labRing[q % LAB_RING];
+    if (r.seq != q + 1) continue;
+    labU16(first ? "" : ",", r.readCm10);
+    first = false;
+  }
+  labOut("],\"last\":[");
+  from = newest > 8 ? newest - 8 : 0;
+  if (from < labStartSeq) from = labStartSeq;
+  first = true;
+  for (uint32_t q = newest; q-- > from;) {  // newest first
+    const LabRec& r = labRing[q % LAB_RING];
+    if (r.seq != q + 1) continue;
+    int pulses = 0;
+    for (int k = 0; k < 3; k++) if (r.rise[k] != LAB_NONE) pulses++;
+    labOut("%s[%lu,", first ? "" : ",", (unsigned long)r.seq);
+    labU16("", r.readCm10);
+    labOut(",%d", pulses);
+    for (int k = 0; k < 3; k++)
+      labOut(",%ld,%ld", r.rise[k] == LAB_NONE ? -1L : (long)r.rise[k], r.fall[k] == LAB_NONE ? -1L : (long)r.fall[k]);
+    labOut(",%lu.%lu,%u]", (unsigned long)(r.gapUs / 1000), (unsigned long)((r.gapUs % 1000) / 100), (unsigned)r.flags);
+    first = false;
+  }
+  labOut("]}");
+  labEnd();
+}
+
+// GET /api/lab: state, heap, per-step totals since the test started.
 static void handleLabJson() {
   server.setContentLength(CONTENT_LENGTH_UNKNOWN);
   server.send(200, "application/json", "");
   int ns = 0;
-  const LabStep* steps = labSteps(labMode ? labMode : 1, &ns);
-  labOut("{\"fw\":\"" FW_VERSION "\",\"mode\":%u,\"run\":%u,\"reason\":\"%s\",\"n_per_step\":%u,\"pings\":%lu,\"start_seq\":%lu,"
-         "\"newest\":%lu,\"ring\":%u,\"left_s\":%ld,\"heap\":%lu,\"heap_max\":%lu,\"min_free\":%lu,\"step\":\"%s\",\"steps\":[",
-         (unsigned)labMode, (unsigned)labRun, labReason, (unsigned)labN, (unsigned long)(labSeq - labStartSeq),
-         (unsigned long)labStartSeq, (unsigned long)labSeq, (unsigned)LAB_RING,
+  const LabStep* steps = labSteps(labP.preset, &ns);
+  labOut("{\"fw\":\"" FW_VERSION "\",\"mode\":%u,\"preset\":%u,\"run\":%u,\"reason\":\"%s\",\"n_per_step\":%u,\"pings\":%lu,"
+         "\"start_seq\":%lu,\"newest\":%lu,\"ring\":%u,\"left_s\":%ld,\"heap\":%lu,\"heap_max\":%lu,\"min_free\":%lu,"
+         "\"step\":\"%s\",\"p\":",
+         (unsigned)labMode, (unsigned)labP.preset, (unsigned)labRun, labReason, (unsigned)labP.stepPings,
+         (unsigned long)(labSeq - labStartSeq), (unsigned long)labStartSeq, (unsigned long)labSeq, (unsigned)LAB_RING,
          labMode ? (long)((int32_t)(labDeadline - millis()) / 1000) : 0L, (unsigned long)ESP.getFreeHeap(),
-         (unsigned long)ESP.getMaxAllocHeap(), (unsigned long)ESP.getMinFreeHeap(), labMode ? steps[labStep].name : "-");
-  for (int i = 0; i < ns; i++) {
+         (unsigned long)ESP.getMaxAllocHeap(), (unsigned long)ESP.getMinFreeHeap(), labMode ? steps[labStep < ns ? labStep : 0].name : "-");
+  labParamsJson();
+  labOut(",\"steps\":[");
+  for (int i = 0; i < ns && i < 8; i++) {
     const LabStat& s = labStats[i];
     labOut("%s{\"name\":\"%s\",\"gap_ms\":%u,\"temp\":%u,\"n\":%lu,\"gap_us_avg\":%lu,\"multi\":%lu,"
            "\"hist\":[%lu,%lu,%lu,%lu,%lu,%lu,%lu],\"after_temp_n\":%lu,\"after_temp_hist\":[%lu,%lu,%lu,%lu,%lu,%lu,%lu]}",
@@ -1034,10 +1278,10 @@ static void handleLabJson() {
            (unsigned long)s.tHist[5], (unsigned long)s.tHist[6]);
   }
   labOut("],\"hist_names\":[\"lt20\",\"20_25\",\"25_33\",\"33_45\",\"45_100\",\"ge100\",\"none\"]}");
-  server.sendContent("");
+  labEnd();
 }
 
-// GET /api/lab.csv?from=SEQ: at most LAB_RING stored pings (about 25 KB), streamed in 1 KB chunks.
+// GET /api/lab.csv?from=SEQ: at most LAB_RING stored pings, streamed in 1 KB chunks.
 static void handleLabCsv() {
   uint32_t from = server.hasArg("from") ? strtoul(server.arg("from").c_str(), nullptr, 10) : 0;
   const uint32_t newest = labSeq;
@@ -1046,16 +1290,19 @@ static void handleLabCsv() {
   server.setContentLength(CONTENT_LENGTH_UNKNOWN);
   server.sendHeader("X-Lab-Oldest", String((unsigned long)oldest));
   server.sendHeader("X-Lab-Newest", String((unsigned long)newest));
+  server.sendHeader("Content-Disposition", "attachment; filename=lab.csv");
   server.send(200, "text/csv", "");
   ChunkOut o;
-  const char* hdr = "seq,run,step,gap_us,pre,rise1,fall1,w1,cm1,rise2,fall2,edges,since_temp_us,temp_us,flags\n";
+  const char* hdr =
+      "seq,run,step,gap_us,pre,rise1,fall1,w1,cm1,rise2,fall2,edges,since_temp_us,temp_us,flags,read_cm,trig_us,rise3,fall3\n";
   o.add(hdr, strlen(hdr));
   int ns = 0;
-  const LabStep* steps = labSteps(labMode ? labMode : 1, &ns);
+  const LabStep* steps = labSteps(labP.preset, &ns);
   for (uint32_t q = from; q < newest; q++) {
     const LabRec& r = labRing[q % LAB_RING];
     if (r.seq != q + 1) continue;
-    char b[140], r1[8] = "", f1[8] = "", w1[8] = "", c1[8] = "", r2[8] = "", f2[8] = "", st[12] = "";
+    char b[180], r1[8] = "", f1[8] = "", w1[8] = "", c1[8] = "", r2[8] = "", f2[8] = "", st[12] = "", rc[8] = "", r3[8] = "",
+                 f3[8] = "";
     if (r.rise[0] != LAB_NONE) snprintf(r1, sizeof(r1), "%u", (unsigned)r.rise[0]);
     if (r.fall[0] != LAB_NONE) snprintf(f1, sizeof(f1), "%u", (unsigned)r.fall[0]);
     if (r.rise[0] != LAB_NONE && r.fall[0] != LAB_NONE) {
@@ -1064,22 +1311,24 @@ static void handleLabCsv() {
     }
     if (r.rise[1] != LAB_NONE) snprintf(r2, sizeof(r2), "%u", (unsigned)r.rise[1]);
     if (r.fall[1] != LAB_NONE) snprintf(f2, sizeof(f2), "%u", (unsigned)r.fall[1]);
+    if (r.rise[2] != LAB_NONE) snprintf(r3, sizeof(r3), "%u", (unsigned)r.rise[2]);
+    if (r.fall[2] != LAB_NONE) snprintf(f3, sizeof(f3), "%u", (unsigned)r.fall[2]);
+    if (r.readCm10 != LAB_NONE) snprintf(rc, sizeof(rc), "%u.%u", (unsigned)(r.readCm10 / 10), (unsigned)(r.readCm10 % 10));
     if (r.sinceTemp != 0xFFFF) snprintf(st, sizeof(st), "%lu", (unsigned long)r.sinceTemp * 100ul);
-    snprintf(b, sizeof(b), "%lu,%u,%s,%lu,%u,%s,%s,%s,%s,%s,%s,%u,%s,%u,%u\n", (unsigned long)r.seq, (unsigned)labRun,
+    snprintf(b, sizeof(b), "%lu,%u,%s,%lu,%u,%s,%s,%s,%s,%s,%s,%u,%s,%u,%u,%s,%u,%s,%s\n", (unsigned long)r.seq, (unsigned)labRun,
              r.step < ns ? steps[r.step].name : "?", (unsigned long)r.gapUs, (unsigned)r.pre, r1, f1, w1, c1, r2, f2,
-             (unsigned)r.edges, st, (unsigned)r.tempUs, (unsigned)r.flags);
+             (unsigned)r.edges, st, (unsigned)r.tempUs, (unsigned)r.flags, rc, (unsigned)r.trigUs, r3, f3);
     o.add(b, strlen(b));
   }
   o.flush();
   server.sendContent("");
 }
 
-// POST /lab?mode=0..3[&n=60][&min=15]: start / stop a test. No settings are written.
+// POST /lab?mode=0..3[&n=60][&min=15]: fix7-compatible start / stop (preset with current params).
 static void handleLabPost() {
   const uint8_t mode = (uint8_t)(server.hasArg("mode") ? atoi(server.arg("mode").c_str()) : 0);
   const uint16_t n = (uint16_t)(server.hasArg("n") ? atoi(server.arg("n").c_str()) : LAB_PINGS);
   uint16_t mins = (uint16_t)(server.hasArg("min") ? atoi(server.arg("min").c_str()) : LAB_MAX_MIN);
-  if (mins > 60) mins = 60;
   const char* err = "";
   if (!labStart(mode, n, mins, &err)) {
     server.send(409, "text/plain", err);
@@ -1087,6 +1336,126 @@ static void handleLabPost() {
   }
   server.send(200, "text/plain", mode ? "lab started" : "lab stopped");
 }
+
+// Read the form args into p; every value is bounded by labClamp().
+static void labArgs(LabParams& p) {
+  auto g = [](const char* k, long cur) -> long { return server.hasArg(k) ? atol(server.arg(k).c_str()) : cur; };
+  long v;
+  v = g("gap", p.gapMs);      p.gapMs = (uint16_t)(v <= 0 ? 0 : labClampL(v, 18, 2000));
+  v = g("trig", p.trigUs);    p.trigUs = (uint16_t)labClampL(v, 10, 1000);
+  v = g("win", p.winUs);      p.winUs = (uint32_t)labClampL(v, 2000, 120000);
+  v = g("blank", p.blankCm);  p.blankCm = (uint8_t)labClampL(v, 0, 100);
+  v = g("n", p.batchN);       p.batchN = (uint8_t)labClampL(v, 1, 50);
+  v = g("filt", p.filt);      p.filt = (uint8_t)labClampL(v, 0, 2);
+  v = g("temp", p.tempPos);   p.tempPos = (uint8_t)labClampL(v, 0, 3);
+  v = g("toff", p.tempOffMs); p.tempOffMs = (uint16_t)labClampL(v, 0, 1000);
+  v = g("tev", p.tempEveryMs); p.tempEveryMs = (uint16_t)labClampL(v, 100, 10000);
+  v = g("idle", p.idleMs);    p.idleMs = (uint16_t)labClampL(v, 0, 10000);
+  v = g("cap", p.capture);    p.capture = (uint8_t)labClampL(v, 0, 2);
+  v = g("preset", p.preset);  p.preset = (uint8_t)labClampL(v, 0, 3);
+  v = g("sp", p.stepPings);   p.stepPings = (uint16_t)labClampL(v, 20, 500);
+  v = g("min", p.minutes);    p.minutes = (uint16_t)labClampL(v, 1, 120);
+  labClamp(p);
+}
+static void labReply(int code, const char* msg) {
+  server.setContentLength(CONTENT_LENGTH_UNKNOWN);
+  server.send(code, "application/json", "");
+  labOut("{\"ok\":%s,\"msg\":\"%s\",\"on\":%u,\"saved\":%u,\"auto\":%u,\"p\":", code == 200 ? "true" : "false", msg,
+         (unsigned)labMode, (unsigned)labHasSaved, (unsigned)labAuto);
+  labParamsJson();
+  labOut("}");
+  labEnd();
+}
+// POST /lab/apply?gap=&trig=&...: (re)start the lab with these values (not saved).
+static void handleLabApply() {
+  LabParams p = labP;
+  labArgs(p);
+  labP = p;
+  const char* err = "";
+  if (!labStartP("web apply", &err)) { labReply(409, err); return; }
+  labReply(200, "lab running");
+}
+static void handleLabStop() {
+  labStop("stopped by request");
+  labReply(200, "normal mode");
+}
+// POST /lab/save?...&auto=0|1: store the values in NVS namespace "lab" (does not start anything).
+static void handleLabSave() {
+  LabParams p = labP;
+  labArgs(p);
+  if (labMode && memcmp(&p, &labP, sizeof(p)) != 0) labStop("params saved, press Apply");
+  labP = p;
+  const bool a = server.hasArg("auto") && atoi(server.arg("auto").c_str()) == 1;
+  if (!labSaveParams(a)) { labReply(500, "NVS write failed"); return; }
+  labReply(200, a ? "saved, lab starts after reboot" : "saved (normal mode after reboot)");
+}
+// POST /lab/reset: clear the "lab" namespace only, defaults back, lab stopped.
+static void handleLabReset() {
+  labStop("lab params reset");
+  const bool ok = labClearSaved();
+  labReply(ok ? 200 : 500, ok ? "lab params reset to defaults" : "NVS clear failed");
+}
+
+// GET /lab: the lab page, served from flash (PROGMEM), no heap copy.
+static const char LAB_HTML[] PROGMEM = R"LABPAGE(<!doctype html><html><head><meta charset=utf-8><meta name=viewport content="width=device-width,initial-scale=1">
+<title>Tank echo lab</title><style>body{font-family:sans-serif;margin:8px;max-width:760px}input,select{width:7em}td{padding:2px 4px;font-size:14px}
+button{margin:2px}#h span{display:inline-block;background:#48c;vertical-align:bottom;width:12px;margin-right:2px}#h{height:82px;border-bottom:1px solid #999}
+pre{font-size:12px;background:#f4f4f4;padding:4px;overflow-x:auto}#st{font-weight:bold;margin:4px 0}.n{color:#666;font-size:12px}</style></head><body>
+<h3>Tank echo lab (fix8)</h3><div id=st>loading...</div>
+<table>
+<tr><td>Ping gap ms (0 = next ping as soon as the echo is over)<td><input id=gap type=number><td class=n>0 or 18-2000
+<tr><td>Trigger pulse width &micro;s<td><input id=trig type=number><td class=n>10-1000
+<tr><td>Listen window &micro;s (also pulseIn timeout, max 40000)<td><input id=win type=number><td class=n>2000-120000
+<tr><td>Ignore pulses shorter than cm (blanking)<td><input id=blank type=number><td class=n>0-100
+<tr><td>Pings per batch<td><input id=n type=number><td class=n>1-50
+<tr><td>Batch filter<td><select id=filt><option value=0>raw (last ping)<option value=1>median<option value=2>mode (1 cm histogram)</select>
+<tr><td>Temperature read<td><select id=temp><option value=0>off<option value=1>right before ping<option value=2>at offset after trigger<option value=3>before + 10 ms pause</select>
+<tr><td>Temp offset ms (keep below gap) / every ms<td><input id=toff type=number> <input id=tev type=number><td class=n>0-1000 / 100-10000
+<tr><td>Idle (silence) before each batch ms<td><input id=idle type=number><td class=n>0-10000
+<tr><td>Echo capture<td><select id=cap><option value=0>first pulse only<option value=1>all edges (2nd/3rd pulse)<option value=2>pulseIn (old method)</select>
+<tr><td>Preset (overrides gap/temp/idle)<td><select id=preset><option value=0>manual (values above)<option value=1>gap sweep<option value=2>temperature-read policy<option value=3>first ping after idle</select>
+<tr><td>Pings per preset step / time limit min<td><input id=sp type=number> <input id=min type=number><td class=n>20-500 / 1-120
+</table>
+<div class=n>Sensor power-cycle: not possible, the JSN VCC is wired to the board 5V pin (no GPIO switch).</div>
+<button onclick=ap()><b>Apply (start lab)</b></button><button onclick="po('/lab/stop')">Back to normal mode</button>
+<button onclick=pr(1)>Preset: gap sweep</button><button onclick=pr(2)>Preset: temp read</button><button onclick=pr(3)>Preset: idle first ping</button><br>
+<label><input type=checkbox id=auto style="width:auto"> start lab after reboot</label>
+<button onclick=sv()>Save as default</button><button onclick="if(confirm('Reset lab params to defaults?'))po('/lab/reset')">Reset lab params</button>
+<a href="/api/lab.csv" download="lab.csv"><button>Download CSV</button></a> <a href="/api/lab">summary</a> | <a href="/">main page</a>
+<div id=m class=n></div>
+<h4>Last 60 readings (cm, red = ping, blue line = batch result)</h4>
+<canvas id=c width=600 height=170 style="width:100%;max-width:600px;border:1px solid #ccc"></canvas>
+<div class=n>Histogram of readings since Apply: 5 cm bins 0-120 cm, last bar = no echo (hover for count)</div><div id=h></div><div id=hl class=n></div>
+<pre id=l></pre>
+<script>
+var F=['gap','trig','win','blank','n','filt','temp','toff','tev','idle','cap','preset','sp','min'],filled=0;
+function $(i){return document.getElementById(i)}
+function q(){return F.map(function(k){return k+'='+encodeURIComponent($(k).value)}).join('&')}
+function po(u){$('m').textContent='...';return fetch(u,{method:'POST'}).then(function(r){return r.json()}).then(function(j){$('m').textContent=j.msg;fill(j.p);tick()}).catch(function(e){$('m').textContent='error '+e})}
+function ap(){po('/lab/apply?'+q())}
+function sv(){po('/lab/save?'+q()+'&auto='+($('auto').checked?1:0))}
+function pr(x){$('preset').value=x;ap()}
+function fill(p){if(p)F.forEach(function(k){if(p[k]!=null)$(k).value=p[k]})}
+function tick(){fetch('/api/lab/live').then(function(r){return r.json()}).then(function(j){
+if(!filled){fill(j.p);$('auto').checked=!!j.auto;filled=1}
+$('st').textContent=(j.on?'LAB RUNNING (step '+j.step+', '+j.n+' pings, '+j.left_s+' s left) - normal ranging paused':'Normal mode ('+j.reason+')')+
+' | heap '+j.heap+' max '+j.heap_max+' min '+j.min_free+(j.saved?' | saved defaults'+(j.auto?' (auto start)':''):'');
+var c=$('c').getContext('2d'),W=600,H=170,y,i;c.clearRect(0,0,W,H);c.fillStyle='#ddd';c.font='10px sans-serif';
+for(y=0;y<=120;y+=20){var yy=H-y*H/120;c.fillRect(0,yy,W,1);c.fillStyle='#888';c.fillText(y,2,yy-1);c.fillStyle='#ddd'}
+c.fillStyle='#d22';j.cm.forEach(function(v,i){var x=20+i*(W-24)/60;if(v<0){c.fillStyle='#bbb';c.fillRect(x,H-6,5,5);c.fillStyle='#d22';return}c.fillRect(x,H-Math.min(v,120)*H/120-2,5,4)});
+var b=j.batch.filter(function(v){return v>=0});if(b.length){var lb=b[b.length-1];c.fillStyle='#22d';c.fillRect(20,H-Math.min(lb,120)*H/120,W-24,1)}
+var mx=1;j.h.forEach(function(v){if(v>mx)mx=v});
+$('h').innerHTML=j.h.map(function(v,i){return '<span title="'+(i<24?(i*5)+'-'+(i*5+5)+' cm':'no echo')+': '+v+'" style="height:'+Math.round(80*v/mx)+'px;'+(i==24?'background:#999':'')+'"></span>'}).join('');
+var top=[];j.h.forEach(function(v,i){if(v)top.push([v,i])});top.sort(function(a,b){return b[0]-a[0]});
+$('hl').textContent='top bins: '+top.slice(0,5).map(function(t){return (t[1]<24?(t[1]*5)+'-'+(t[1]*5+5)+'cm':'none')+' x'+t[0]}).join(', ');
+var t='params now: '+JSON.stringify(j.p)+'\npulses per ping 0/1/2/3+: '+j.pc.join(' / ')+'\nbatch results (cm, newest last): '+j.batch.map(function(v){return v<0?'--':v}).join(' ')+
+'\n\nnewest pings (rise/fall = us after TRIG; width/58.2 = cm):\n  seq    cm  pulses  rise1 fall1  rise2 fall2  rise3 fall3  gap_ms flags\n';
+j.last.forEach(function(r){t+=r.map(function(v,i){return (v<0&&i!=1?'-':v<0?'--':v)}).join('  ')+'\n'});
+t+='flags: 1 temp-before, 2 temp-in-window, 4 after-idle, 8 >8 edges, 16 no-echo, 32 echo-high-at-trigger, 64 temp-in-gap, 128 first-of-step';
+$('l').textContent=t}).catch(function(e){$('st').textContent='no data: '+e})}
+setInterval(tick,1000);tick();
+</script></body></html>)LABPAGE";
+static void handleLabPage() { server.send_P(200, "text/html", LAB_HTML); }
 
 static void handleSave() {
   Field fields[40];
@@ -1268,6 +1637,12 @@ static void startHttp() {
   server.on("/api/lab", HTTP_GET, handleLabJson);      // fix7: read-only test summary
   server.on("/api/lab.csv", HTTP_GET, handleLabCsv);   // fix7: read-only per-ping CSV
   server.on("/lab", HTTP_POST, handleLabPost);         // fix7: start/stop a test
+  server.on("/lab", HTTP_GET, handleLabPage);          // fix8: lab page (PROGMEM)
+  server.on("/api/lab/live", HTTP_GET, handleLabLive); // fix8: live view JSON (<2 KB)
+  server.on("/lab/apply", HTTP_POST, handleLabApply);  // fix8: start lab with params
+  server.on("/lab/stop", HTTP_POST, handleLabStop);    // fix8: back to normal mode
+  server.on("/lab/save", HTTP_POST, handleLabSave);    // fix8: save params to NVS "lab"
+  server.on("/lab/reset", HTTP_POST, handleLabReset);  // fix8: clear NVS "lab" only
   server.on("/reboot", HTTP_POST, handleReboot);    // fix6: restart, no setting change
   server.on("/api/wifi", HTTP_GET, []() {
     server.send(200, "application/json", wifiListJson(server.hasArg("start")));
@@ -1801,6 +2176,11 @@ void setup() {
   readAppState();
   startRadio();
   startHttp();
+  labLoadSaved();  // fix8: lab params from NVS "lab"; lab starts only if saved with auto
+  if (labHasSaved && labAuto) {
+    const char* e = "";
+    if (!labStartP("auto start (saved)", &e)) LOG("LAB auto start refused: %s\n", e);
+  }
   chosenIps();
   loopBeat = millis();
   xTaskCreatePinnedToCore(healthTask, "health", 4096, nullptr, 1, nullptr, 0);
