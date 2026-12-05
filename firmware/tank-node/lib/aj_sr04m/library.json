@@ -1,0 +1,13 @@
+{
+  "name": "aj_sr04m",
+  "version": "0.3.0",
+  "description": "Vendored copy of cyrilb1531/aj_sr04m v0.3.0 (ESP-IDF component, MIT). AJ-SR04M / JSN-SR04T driver, RMT echo capture.",
+  "license": "MIT",
+  "authors": [{ "name": "Cyril Brunet" }],
+  "frameworks": ["arduino", "espidf"],
+  "platforms": ["espressif32"],
+  "build": {
+    "srcDir": "src",
+    "includeDir": "include"
+  }
+}

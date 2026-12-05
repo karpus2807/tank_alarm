@@ -10,9 +10,21 @@
 #include "config.h"
 #include "app_config.h"
 #include "ble_name.h"
+#include <esp_timer.h>
+#include <soc/gpio_reg.h>
+#include "aj_sr04m.h"       // vendored lib/aj_sr04m v0.3.0 (MIT, Cyril Brunet)
+#include "aj_sr04m_priv.h"  // raw RMT symbols for the diagnostic
 
 // Firmware version, shown in /api/status ("fw") and printed at boot.
-#define FW_VERSION "tank-2026.12.05-fix2"
+#define FW_VERSION "tank-2026.12.05-fix3-rmt-test"
+
+// Ranging mode at boot. 1 = RMT diagnostic: ONE ping every 5 s, every ECHO edge
+// captured by the RMT peripheral (vendored aj_sr04m), trigger->echo-rise time by
+// a GPIO interrupt, last 24 pings at GET /api/diag. 0 = normal pulseIn batches
+// (the fix2 behaviour). Console "DIAG 0" / "DIAG 1" switches until the next reboot.
+#ifndef TANK_RANGE_DIAG
+#define TANK_RANGE_DIAG 1
+#endif
 
 // Raw ping debug lines (every ping). Off by default. Turn on at runtime with
 // the console command "DEBUG 1" (USB or UART0) and off with "DEBUG 0".
@@ -24,7 +36,7 @@ static bool dbgRaw = DEBUG_RAW_DEFAULT;
 // Logs go to UART0 (Serial0) as before, and also to USB CDC (Serial) so a USB
 // serial monitor on the board's USB port shows them.
 static void logPrintf(const char* fmt, ...) {
-  char b[200];
+  char b[360];
   va_list ap;
   va_start(ap, fmt);
   vsnprintf(b, sizeof(b), fmt, ap);
@@ -73,7 +85,9 @@ static const int NEAR_N = 4;
 static float nearVals[NEAR_N];
 static uint8_t nearRun = 0;
 // No accepted sample for FAULT_MS means the reading is invalid, not "last value".
-static const uint32_t FAULT_MS = 45000;  // 3 empty 15 s batches
+// Normal mode: 45 s (3 empty 15 s batches). Diagnostic mode: 60 s (12 pings).
+static bool rangeDiag = TANK_RANGE_DIAG;
+static uint32_t faultMs() { return rangeDiag ? 60000u : 45000u; }
 static bool sensorFault = false;
 // Per-batch echo counters, for the log and /api/status (near_pct, valid_pct).
 static uint16_t batchTries = 0;
@@ -263,6 +277,51 @@ static bool reportedOk() {
   return readingStable && !isnan(smoothCm);
 }
 
+// ---- fix3 RMT diagnostic state (see serviceDiag) ----
+static const uint32_t DIAG_GAP_MS = 5000;  // one trigger every 5 s
+static const int DIAG_RING = 24;           // last 24 pings kept for /api/diag
+static const int DIAG_RUNS = 24;           // level runs kept per ping
+static const int DIAG_ISR_MAX = 12;        // GPIO-interrupt edges kept per ping
+static const int DIAG_MED_N = 5;           // reported value: median of 5 valid
+static const int32_t DIAG_NONE = INT32_MIN;
+struct DiagPing {
+  uint32_t seq;
+  uint32_t t;            // millis() at the trigger
+  uint8_t pre;           // ECHO level just before the trigger
+  uint8_t src;           // 0 = RMT (aj_sr04m), 1 = pulseIn fallback
+  int8_t lib;            // aj_sr04m status: 0 ok, 1 no echo, 2 bad crc, 3 bad frame, -1 n/a, -2 trigger error
+  uint8_t trunc;         // RMT buffer full (capture cut short)
+  int16_t libMm;         // aj_sr04m distance in mm, -1 when not OK
+  uint16_t us;           // first HIGH width in us, 0 = none
+  uint8_t pulses;        // HIGH runs seen in the capture
+  uint8_t nRuns;
+  uint16_t runs[DIAG_RUNS];  // bit 15 = level, bits 0-14 = duration us
+  int32_t riseUs;        // ECHO rise after TRIG fell (GPIO interrupt), DIAG_NONE if none
+  int32_t fallUs;        // ECHO fall after TRIG fell
+  uint8_t isrEdges;      // edges seen by the interrupt
+  uint8_t nIsr;
+  int32_t isrT[DIAG_ISR_MAX];  // edge time after TRIG fell, us
+  uint8_t isrL[DIAG_ISR_MAX];  // level after the edge
+  uint16_t trigCallUs;   // time spent arming RMT + 20 us trigger
+  char use;              // 'v' valid sample, 'n' near-gated, 'w' outside tank window, '-' no usable pulse
+};
+static DiagPing diagRing[DIAG_RING];
+static uint8_t diagN = 0;
+static uint8_t diagI = 0;
+static uint32_t diagSeq = 0;
+static float diagValid[DIAG_MED_N];
+static uint8_t diagValidN = 0;
+static uint8_t diagValidI = 0;
+static aj_sr04m_handle_t sr04 = nullptr;
+static const DiagPing* diagLast() {
+  if (!diagN) return nullptr;
+  return &diagRing[(diagI + DIAG_RING - 1) % DIAG_RING];
+}
+static void appendI32(String& s, int32_t v) {
+  if (v == DIAG_NONE) s += "null";
+  else s += String((long)v);
+}
+
 static String statusJson() {
   chosenIps();
   const float cm = smoothCm;
@@ -291,6 +350,24 @@ static String statusJson() {
   s += String((unsigned)lastNearPct);
   s += ",\"valid_pct\":";
   s += String((unsigned)lastValidPct);
+  if (rangeDiag) {
+    // Optional, new in fix3: last diagnostic ping. Full list: GET /api/diag.
+    const DiagPing* d = diagLast();
+    s += ",\"diag\":{\"mode\":\"";
+    s += sr04 ? "rmt" : "pulsein";
+    s += "\"";
+    if (d) {
+      s += ",\"n\":" + String((unsigned long)d->seq);
+      s += ",\"age_ms\":" + String((unsigned long)(millis() - d->t));
+      s += ",\"us\":" + String((unsigned)d->us);
+      s += ",\"cm\":";
+      s += d->us ? String(d->us / 58.2f, 1) : "-1";
+      s += ",\"pulses\":" + String((unsigned)d->pulses);
+      s += ",\"rise_us\":";
+      appendI32(s, d->riseUs);
+    }
+    s += "}";
+  }
   s += ",\"lvl\":";
   s += levelWet ? "1" : "0";
   s += ",\"link\":";
@@ -558,6 +635,8 @@ static String wifiListJson(bool start) {
   return s;
 }
 
+static String diagJson();
+
 static void startHttp() {
   server.on("/", HTTP_GET, []() {
     pageErr[0] = 0;
@@ -566,6 +645,9 @@ static void startHttp() {
   });
   server.on("/api/status", HTTP_GET, []() {
     server.send(200, "application/json", statusJson());
+  });
+  server.on("/api/diag", HTTP_GET, []() {  // fix3: read-only per-ping RMT data
+    server.send(200, "application/json", diagJson());
   });
   server.on("/api/wifi", HTTP_GET, []() {
     server.send(200, "application/json", wifiListJson(server.hasArg("start")));
@@ -704,6 +786,232 @@ static float pingCm() {
   rawCm = cm;
   if (us < 1164 || us > 24000) return NAN;
   return rawCm;
+}
+
+// ---------------------------------------------------------------------------
+// fix3 RMT diagnostic (TANK_RANGE_DIAG / console "DIAG 1").
+// Every DIAG_GAP_MS: exactly one 20 us trigger. aj_sr04m arms an RMT RX channel
+// on ECHO (1 us ticks, glitches < 1 us filtered); the capture ends when one
+// level lasts 30 ms, so every HIGH/LOW run within ~30 ms of the last edge is
+// recorded. A GPIO interrupt on the same pin timestamps each edge with
+// esp_timer, which gives trigger->rise time (RMT gives run lengths only).
+// cm = first HIGH width / 58.2. Each ping is one sample; the reported distance
+// is the median of the last 5 valid samples; no valid sample for 60 s = fault.
+// The ping blocks loop() ~31 ms (up to 100 ms when no echo) once per 5 s.
+static volatile bool isrArmed = false;
+static volatile uint8_t isrN = 0;
+static volatile uint8_t isrCount = 0;
+static volatile int64_t isrT[DIAG_ISR_MAX];
+static volatile uint8_t isrL[DIAG_ISR_MAX];
+
+static void IRAM_ATTR echoIsr() {
+  if (!isrArmed) return;
+  const int64_t t = esp_timer_get_time();
+  const uint8_t lvl = (REG_READ(GPIO_IN_REG) >> PIN_ECHO) & 1u;
+  const uint8_t n = isrN;
+  if (n < DIAG_ISR_MAX) {
+    isrT[n] = t;
+    isrL[n] = lvl;
+    isrN = n + 1;
+  }
+  if (isrCount < 255) isrCount = isrCount + 1;
+}
+
+static_assert(CONFIG_AJ_SR04M_TRIGGER_PIN == PIN_TRIG, "aj_sr04m TRIG pin must match config.h");
+static_assert(CONFIG_AJ_SR04M_ECHO_PIN == PIN_ECHO, "aj_sr04m ECHO pin must match config.h");
+
+static void startSr04() {
+  const esp_err_t e = aj_sr04m_init();
+  if (e == ESP_OK) sr04 = aj_sr04m_get_handle(0);
+  if (sr04) LOG("aj_sr04m v0.3.0 RMT capture ready (TRIG %d ECHO %d, trig %d us)\n", PIN_TRIG, PIN_ECHO, AJ_SR04M_MODE1_TRIGGER_US);
+  else LOG("aj_sr04m init failed (%s): diagnostic falls back to pulseIn\n", esp_err_to_name(e));
+  attachInterrupt(PIN_ECHO, echoIsr, CHANGE);
+}
+
+static void diagDecodeRmt(DiagPing& p) {
+  const aj_sr04m_sensor_t* sen = (const aj_sr04m_sensor_t*)sr04;
+  const size_t n = sen->rx_num_symbols;
+  p.trunc = n >= 64 ? 1 : 0;  // AJ_SR04M_RMT_NUM_SYMBOLS
+  for (size_t i = 0; i < n; i++) {
+    const rmt_symbol_word_t& w = sen->rx_buffer[i];
+    const uint16_t lv[2] = {(uint16_t)w.level0, (uint16_t)w.level1};
+    const uint16_t du[2] = {(uint16_t)w.duration0, (uint16_t)w.duration1};
+    for (int k = 0; k < 2; k++) {
+      if (!du[k]) continue;
+      if (lv[k]) {
+        if (!p.us) p.us = du[k];
+        if (p.pulses < 255) p.pulses++;
+      }
+      if (p.nRuns < DIAG_RUNS) p.runs[p.nRuns++] = (uint16_t)((lv[k] << 15) | (du[k] & 0x7FFF));
+    }
+  }
+}
+
+static void diagPing(uint32_t now) {
+  DiagPing p;
+  memset(&p, 0, sizeof(p));
+  p.seq = ++diagSeq;
+  p.t = now;
+  p.lib = -1;
+  p.libMm = -1;
+  p.riseUs = DIAG_NONE;
+  p.fallUs = DIAG_NONE;
+  p.use = '-';
+  p.pre = digitalRead(PIN_ECHO) == HIGH ? 1 : 0;
+  isrN = 0;
+  isrCount = 0;
+  isrArmed = true;
+  const int64_t tCall = esp_timer_get_time();
+  int64_t tEnd = tCall;
+  if (sr04) {
+    p.src = 0;
+    ((aj_sr04m_sensor_t*)sr04)->rx_num_symbols = 0;  // so a timed-out read shows nothing stale
+    const esp_err_t e = aj_sr04m_trigger(sr04);       // arms RMT, then TRIG high 20 us
+    tEnd = esp_timer_get_time();
+    if (e != ESP_OK) {
+      p.lib = -2;
+    } else {
+      int16_t mm = -1;
+      const aj_sr04m_dist_status_t st = aj_sr04m_read_distance(sr04, &mm);  // waits for the capture
+      p.lib = (int8_t)st;
+      p.libMm = st == AJ_SR04M_DIST_OK ? mm : -1;
+      diagDecodeRmt(p);
+    }
+  } else {
+    p.src = 1;
+    digitalWrite(PIN_TRIG, LOW);
+    delayMicroseconds(4);
+    digitalWrite(PIN_TRIG, HIGH);
+    delayMicroseconds(20);
+    digitalWrite(PIN_TRIG, LOW);
+    tEnd = esp_timer_get_time();
+    const unsigned long us = pulseIn(PIN_ECHO, HIGH, 30000UL);
+    p.us = us > 65535 ? 65535 : (uint16_t)us;
+    p.pulses = us ? 1 : 0;
+    delay(2);
+  }
+  isrArmed = false;
+  p.trigCallUs = (uint16_t)((tEnd - tCall) > 65535 ? 65535 : (tEnd - tCall));
+  p.isrEdges = isrCount;
+  const uint8_t ni = isrN < DIAG_ISR_MAX ? isrN : DIAG_ISR_MAX;
+  for (uint8_t i = 0; i < ni; i++) {
+    const int32_t rel = (int32_t)(isrT[i] - tEnd);
+    p.isrT[i] = rel;
+    p.isrL[i] = isrL[i];
+    if (isrL[i] && p.riseUs == DIAG_NONE) p.riseUs = rel;
+    else if (!isrL[i] && p.riseUs != DIAG_NONE && p.fallUs == DIAG_NONE) p.fallUs = rel;
+  }
+  p.nIsr = ni;
+
+  // One sample per ping, same checks as normal mode (90/20 window, near gate).
+  const float cm = p.us ? (float)p.us / 58.2f : NAN;
+  rawCm = cm;
+  const float d = (p.us >= 1164 && p.us <= 24000) ? cm : NAN;
+  if (isnan(d)) p.use = '-';
+  else if (echoNear(d)) p.use = 'n';
+  else if (!echoOk(d, false)) p.use = 'w';
+  else p.use = 'v';
+  if (p.use == 'v') {
+    diagValid[diagValidI] = d;
+    diagValidI = (diagValidI + 1) % DIAG_MED_N;
+    if (diagValidN < DIAG_MED_N) diagValidN++;
+    float tmp[DIAG_MED_N];
+    for (uint8_t i = 0; i < diagValidN; i++) tmp[i] = diagValid[i];
+    sortFloats(tmp, diagValidN);
+    smoothCm = quantile(tmp, diagValidN, 0.5f);
+    spreadCm = tmp[diagValidN - 1] - tmp[0];
+    readingStable = diagValidN >= 3 && spreadCm <= 3.0f;
+    lastAccept = now;
+  }
+  diagRing[diagI] = p;
+  diagI = (diagI + 1) % DIAG_RING;
+  if (diagN < DIAG_RING) diagN++;
+  unsigned nNear = 0, nValid = 0;
+  for (uint8_t i = 0; i < diagN; i++) {
+    if (diagRing[i].use == 'n') nNear++;
+    if (diagRing[i].use == 'v') nValid++;
+  }
+  lastNearPct = (uint8_t)((100u * nNear) / diagN);
+  lastValidPct = (uint8_t)((100u * nValid) / diagN);
+
+  char runs[150];
+  size_t o = 0;
+  runs[0] = 0;
+  for (uint8_t i = 0; i < p.nRuns && o < sizeof(runs) - 12; i++) {
+    o += snprintf(runs + o, sizeof(runs) - o, " %c%u", (p.runs[i] >> 15) ? 'H' : 'L', (unsigned)(p.runs[i] & 0x7FFF));
+  }
+  char rise[12], fall[12];
+  if (p.riseUs == DIAG_NONE) strcpy(rise, "none"); else snprintf(rise, sizeof(rise), "%ld", (long)p.riseUs);
+  if (p.fallUs == DIAG_NONE) strcpy(fall, "none"); else snprintf(fall, sizeof(fall), "%ld", (long)p.fallUs);
+  LOG("DIAG #%lu %s pre=%u us=%u cm=%.1f pulses=%u rise=%s fall=%s isr=%u lib=%d/%dmm trig=%uus use=%c med=%.1f%s runs:%s\n",
+      (unsigned long)p.seq, p.src ? "pulsein" : "rmt", p.pre, (unsigned)p.us, isnan(cm) ? -1.0f : cm, (unsigned)p.pulses,
+      rise, fall, (unsigned)p.isrEdges, (int)p.lib, (int)p.libMm, (unsigned)p.trigCallUs, p.use,
+      isnan(smoothCm) ? -1.0f : smoothCm, p.trunc ? " TRUNC" : "", runs);
+}
+
+static void serviceDiag(uint32_t now) {
+  static uint32_t lastPingAt = 0;
+  if (lastPingAt && (uint32_t)(now - lastPingAt) < DIAG_GAP_MS) return;
+  lastPingAt = now;
+  diagPing(now);
+}
+
+static String diagJson() {
+  String s;
+  s.reserve(9000);
+  s = "{\"fw\":\"" FW_VERSION "\",\"mode\":\"";
+  s += !rangeDiag ? "off" : (sr04 ? "rmt" : "pulsein");
+  s += "\",\"gap_ms\":" + String((unsigned long)DIAG_GAP_MS);
+  s += ",\"trig_us\":" + String((int)AJ_SR04M_MODE1_TRIGGER_US);
+  s += ",\"idle_ms\":30,\"tick_us\":1,\"us_per_cm\":58.2";
+  s += ",\"gate\":" + String(nearGateCm(), 1);
+  s += ",\"lvl\":";
+  s += levelWet ? "1" : "0";
+  s += ",\"cm\":";
+  s += isnan(smoothCm) ? "-1" : String(smoothCm, 1);
+  s += ",\"valid_n\":" + String((unsigned)diagValidN);
+  s += ",\"fault\":";
+  s += sensorFault ? "1" : "0";
+  s += ",\"pings\":" + String((unsigned long)diagSeq);
+  s += ",\"now\":" + String((unsigned long)millis());
+  s += ",\"last\":[";
+  for (uint8_t k = 0; k < diagN; k++) {  // newest first
+    const DiagPing& p = diagRing[(diagI + DIAG_RING - 1 - k) % DIAG_RING];
+    if (k) s += ",";
+    s += "{\"n\":" + String((unsigned long)p.seq);
+    s += ",\"t\":" + String((unsigned long)p.t);
+    s += ",\"src\":\"";
+    s += p.src ? "pulsein" : "rmt";
+    s += "\",\"pre\":" + String((unsigned)p.pre);
+    s += ",\"us\":" + String((unsigned)p.us);
+    s += ",\"cm\":";
+    s += p.us ? String(p.us / 58.2f, 1) : "-1";
+    s += ",\"pulses\":" + String((unsigned)p.pulses);
+    s += ",\"runs\":[";
+    for (uint8_t i = 0; i < p.nRuns; i++) {
+      if (i) s += ",";
+      s += "[" + String((unsigned)(p.runs[i] >> 15)) + "," + String((unsigned)(p.runs[i] & 0x7FFF)) + "]";
+    }
+    s += "],\"trunc\":" + String((unsigned)p.trunc);
+    s += ",\"rise_us\":";
+    appendI32(s, p.riseUs);
+    s += ",\"fall_us\":";
+    appendI32(s, p.fallUs);
+    s += ",\"isr_edges\":" + String((unsigned)p.isrEdges);
+    s += ",\"isr\":[";
+    for (uint8_t i = 0; i < p.nIsr; i++) {
+      if (i) s += ",";
+      s += "[" + String((unsigned)p.isrL[i]) + "," + String((long)p.isrT[i]) + "]";
+    }
+    s += "],\"lib\":" + String((int)p.lib);
+    s += ",\"lib_mm\":" + String((int)p.libMm);
+    s += ",\"trig_call_us\":" + String((unsigned)p.trigCallUs);
+    s += ",\"use\":\"";
+    s += p.use;
+    s += "\"}";
+  }
+  s += "]}";
+  return s;
 }
 
 static const int HIGH_N = 21;
@@ -958,7 +1266,7 @@ static void serviceRange(uint32_t now) {
 // sends it as a live reading. "ok" stays 0, "fault" is 1, cm and pct go to -1
 // (the alarm node and the Android app already read -1 as "no value").
 static void serviceFault(uint32_t now) {
-  const bool bad = (uint32_t)(now - lastAccept) > FAULT_MS;  // lastAccept 0: none since boot
+  const bool bad = (uint32_t)(now - lastAccept) > faultMs();  // lastAccept 0: none since boot
   if (bad && !sensorFault) {
     sensorFault = true;
     smoothCm = NAN;
@@ -971,7 +1279,9 @@ static void serviceFault(uint32_t now) {
     riseRun = 0;
     riseAnchor = NAN;
     nearRun = 0;
-    LOGLN("FAULT: no valid echo for 45 s, reading invalid");
+    diagValidN = 0;
+    diagValidI = 0;
+    LOG("FAULT: no valid echo for %lu s, reading invalid\n", (unsigned long)(faultMs() / 1000));
   } else if (!bad && sensorFault) {
     sensorFault = false;
     LOGLN("FAULT cleared");
@@ -1013,6 +1323,17 @@ static void handleLine(const char* line, bool fromUart) {
   } else if (!strcasecmp(line, "DEBUG 0")) {
     dbgRaw = false;
     LOGLN("debug raw ping: off");
+  } else if (!strcasecmp(line, "DIAG 1") || !strcasecmp(line, "DIAG 0")) {
+    // Runtime switch, not saved: a reboot goes back to TANK_RANGE_DIAG.
+    rangeDiag = line[5] == '1';
+    smoothCm = NAN;
+    distN = 0;
+    distI = 0;
+    diagValidN = 0;
+    diagValidI = 0;
+    readingStable = false;
+    tightSince = 0;
+    LOG("range mode: %s\n", rangeDiag ? "RMT diagnostic, 1 ping / 5 s" : "normal pulseIn batches");
   }
 }
 
@@ -1093,6 +1414,8 @@ void setup() {
     saveTrim();
   }
   migrateGeometry();
+  startSr04();
+  LOG("range mode: %s\n", rangeDiag ? "RMT diagnostic, 1 ping / 5 s" : "normal pulseIn batches");
   startRadio();
   startHttp();
   chosenIps();
@@ -1115,7 +1438,8 @@ void loop() {
     lastTemp = now;
     sampleBoardTemp();
   }
-  serviceRange(now);
+  if (rangeDiag) serviceDiag(now);
+  else serviceRange(now);
   serviceFault(now);
   logRangeStatus(now);
   if (cfg.mode != MODE_NONE && (lastSend == 0 || now - lastSend >= SEND_MS)) {

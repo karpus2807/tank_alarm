@@ -46,10 +46,37 @@ JSON routes send `Access-Control-Allow-Origin: *`. A bad form POST returns the H
 | `spread` | Spread of recent readings, centimetres |
 | `share` | Always `0`. The hotspot is for setup and does not share internet |
 | `lvl` | Level sensor. `1` means full: `pct` is 100 and the alarm sounds continuously until touch mute. `0` leaves `pct` to the ultrasonic reading |
-| `fault` | `1` when no valid echo was accepted for 45 s. `cm` and `pct` are then `-1`. Optional, fix1 and later |
+| `fault` | `1` when no valid echo was accepted for 45 s (60 s in the fix3 diagnostic mode). `cm` and `pct` are then `-1`. Optional, fix1 and later |
 | `fw` | Firmware version, for example `tank-2026.12.05-fix2`. Optional |
 | `near_pct`, `valid_pct` | Percent of pings in the last batch rejected as too near (under 25 cm while the level sensor is dry) and accepted as valid. Optional, fix2 and later |
 | `link` | `1` when an alarm packet arrived in the last 20 seconds |
+| `diag` | Only in the fix3 RMT diagnostic mode. Last ping: `{"mode":"rmt","n":12,"age_ms":800,"us":1298,"cm":22.3,"pulses":1,"rise_us":512}`. `mode` is `pulsein` if the RMT driver failed to start. Optional, fix3 and later |
+
+### `GET /api/diag`
+
+Read-only, fix3 and later. Last 24 diagnostic pings, newest first. One trigger (20 us) every 5 s; the RMT peripheral records every ECHO level run (1 us steps) until one level lasts 30 ms.
+
+```json
+{"fw":"tank-2026.12.05-fix3-rmt-test","mode":"rmt","gap_ms":5000,"trig_us":20,"idle_ms":30,"tick_us":1,"us_per_cm":58.2,
+ "gate":25.0,"lvl":0,"cm":-1,"valid_n":0,"fault":1,"pings":12,"now":61234,
+ "last":[{"n":12,"t":60010,"src":"rmt","pre":0,"us":1298,"cm":22.3,"pulses":1,"runs":[[1,1298]],"trunc":0,
+          "rise_us":512,"fall_us":1811,"isr_edges":2,"isr":[[1,512],[0,1811]],"lib":0,"lib_mm":222,"trig_call_us":31,"use":"n"}]}
+```
+
+| Field | Meaning |
+|---|---|
+| `mode` | `rmt`, `pulsein` (RMT driver failed, fallback) or `off` (normal mode) |
+| `cm`, `valid_n` | Reported distance (median of the last 5 valid pings) and how many valid pings it uses |
+| `pre` | ECHO level just before the trigger. `1` = pin already high |
+| `us`, `cm` | First HIGH run width and width / 58.2 |
+| `pulses` | Number of HIGH runs in the capture |
+| `runs` | Every recorded run as `[level, us]` in order (max 24) |
+| `trunc` | `1` when the RMT buffer filled up (pin oscillating) |
+| `rise_us`, `fall_us` | First ECHO rise and the fall after it, in us after TRIG went low (GPIO interrupt, a few us latency). `null` = none |
+| `isr` | Interrupt edges as `[level after edge, us after TRIG low]` (max 12); `isr_edges` counts all |
+| `lib`, `lib_mm` | aj_sr04m result: 0 ok, 1 no echo, 2 bad checksum, 3 bad frame, -2 trigger error; its distance in mm |
+| `trig_call_us` | Time to arm RMT and send the 20 us trigger |
+| `use` | `v` valid sample, `n` rejected as too near (gate), `w` outside the tank window, `-` no usable pulse |
 
 ### `GET /`
 
