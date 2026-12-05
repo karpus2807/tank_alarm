@@ -11,8 +11,29 @@
 #include "app_config.h"
 #include "ble_name.h"
 
-#define LOG(...) Serial0.printf(__VA_ARGS__)
-#define LOGLN(msg) Serial0.println(msg)
+// Firmware version, shown in /api/status ("fw") and printed at boot.
+#define FW_VERSION "tank-2026.12.05-fix1"
+
+// Raw ping debug lines (every ping). Off by default. Turn on at runtime with
+// the console command "DEBUG 1" (USB or UART0) and off with "DEBUG 0".
+#ifndef DEBUG_RAW_DEFAULT
+#define DEBUG_RAW_DEFAULT 0
+#endif
+static bool dbgRaw = DEBUG_RAW_DEFAULT;
+
+// Logs go to UART0 (Serial0) as before, and also to USB CDC (Serial) so a USB
+// serial monitor on the board's USB port shows them.
+static void logPrintf(const char* fmt, ...) {
+  char b[200];
+  va_list ap;
+  va_start(ap, fmt);
+  vsnprintf(b, sizeof(b), fmt, ap);
+  va_end(ap);
+  Serial0.print(b);
+  Serial.print(b);
+}
+#define LOG(...) logPrintf(__VA_ARGS__)
+#define LOGLN(msg) logPrintf("%s\n", (msg))
 
 WebServer server(HTTP_PORT);
 WiFiUDP UdpWifi;
@@ -46,6 +67,14 @@ static uint8_t outRun = 0;
 static float riseAnchor = NAN;
 static uint8_t riseRun = 0;
 static float trimCm = 0;
+// A near batch (more than 3 cm closer than smoothCm) is held back until a few
+// agree. See serviceRange().
+static const int NEAR_N = 4;
+static float nearVals[NEAR_N];
+static uint8_t nearRun = 0;
+// No accepted sample for FAULT_MS means the reading is invalid, not "last value".
+static const uint32_t FAULT_MS = 30000;
+static bool sensorFault = false;
 static bool levelWet = false;
 static float boardC = NAN;
 
@@ -249,6 +278,9 @@ static String statusJson() {
   s += ",\"spread\":";
   s += String(spreadCm, 1);
   s += ",\"share\":0";
+  s += ",\"fault\":";
+  s += sensorFault ? "1" : "0";
+  s += ",\"fw\":\"" FW_VERSION "\"";
   s += ",\"lvl\":";
   s += levelWet ? "1" : "0";
   s += ",\"link\":";
@@ -349,6 +381,8 @@ static bool calibrateFrom(float emptyCm, float fullCm, float nowPct, char* err, 
   outAnchor = NAN;
   riseRun = 0;
   riseAnchor = NAN;
+  nearRun = 0;
+  sensorFault = false;
   snprintf(err, errN, "Echo %.1f cm is %d%%. Span stays %.1f cm", measured, (int)(nowPct + 0.5f), span);
   return true;
 }
@@ -574,9 +608,10 @@ static void sendStatus(float cm, float pct, bool ok) {
   char buf[TANK_PACKET_MAX];
   int used = snprintf(buf, sizeof(buf),
                       "{\"mac\":\"%s\",\"lan\":\"%s\",\"wifi\":\"%s\",\"role\":\"tank\",\"id\":%u,\"cm\":%.1f,\"pct\":%.1f,\"ok\":%u,\"lvl\":%u,"
-                      "\"lo\":%u,\"md\":%u,\"hi\":%u,\"cr\":%u,\"rb\":%u,\"ls\":%u,",
+                      "\"lo\":%u,\"md\":%u,\"hi\":%u,\"cr\":%u,\"rb\":%u,\"ls\":%u,\"fault\":%u,",
                       lan, lan, wifi, TANK_ID, isnan(cm) ? -1.0f : cm, isnan(pct) ? -1.0f : pct, ok ? 1u : 0u,
-                      levelWet ? 1u : 0u, cfg.lowPct, cfg.midPct, cfg.highPct, cfg.critPct, cfg.resetPct, cfg.levelSolid);
+                      levelWet ? 1u : 0u, cfg.lowPct, cfg.midPct, cfg.highPct, cfg.critPct, cfg.resetPct, cfg.levelSolid,
+                      sensorFault ? 1u : 0u);
   const BeepPat* pats[] = {&cfg.low, &cfg.mid, &cfg.high, &cfg.crit};
   const char* keys[] = {"lp", "mp", "hp", "cp"};
   for (int i = 0; i < 4 && used > 0 && used < (int)sizeof(buf) - 40; i++) {
@@ -630,6 +665,7 @@ static float pingCm() {
   digitalWrite(PIN_TRIG, LOW);
   const unsigned long us = pulseIn(PIN_ECHO, HIGH, 25000UL);
   const float cm = echoUsToCm(us);
+  if (dbgRaw) LOG("PING us=%lu cm=%.1f\n", us, isnan(cm) ? -1.0f : cm);
   if (isnan(cm)) {
     rawCm = NAN;
     return NAN;
@@ -641,7 +677,10 @@ static float pingCm() {
 
 static const int HIGH_N = 21;
 static const int COLLECT_MAX = 60;
-static const uint32_t PING_GAP_MS = 60;
+// 80 ms between ping starts (was 60). The JSN-SR04T needs at least about 60 ms,
+// and a closed tank rings for a while, so the extra margin keeps the tail of one
+// echo out of the next ping. Cost: a 21-ping batch takes about 1.7 s, not 1.3 s.
+static const uint32_t PING_GAP_MS = 80;
 
 // The nearer echo is a second reflection. Keep the farther cluster.
 static int higherSide(const float* in, int n, float* out, int cap, bool* splitOut) {
@@ -815,10 +854,88 @@ static void serviceRange(uint32_t now) {
     }
     return;
   }
-  // A batch that is only the nearer echo is the false reflection seen in the
-  // 5 minute sample, about 6 cm closer than the real surface. Ignore it.
-  if (!split && !isnan(smoothCm) && smoothCm - sample > 3.0f) return;
+  // A batch that is only the nearer echo can be the false reflection seen in the
+  // 5 minute sample, about 6 cm closer than the real surface. Hold it back, but
+  // not forever: if NEAR_N batches in a row agree within 1 cm, the water really
+  // is there (it rose while the sensor was unsteady) and the reading snaps to it.
+  // The old code rejected every such batch for good and froze the reading.
+  if (!split && !isnan(smoothCm) && smoothCm - sample > 3.0f) {
+    if (nearRun > 0 && fabsf(sample - nearVals[nearRun - 1]) > 1.0f) nearRun = 0;
+    nearVals[nearRun++] = sample;
+    LOG("NEAR batch %.1f cm vs %.1f cm, run %u/%d\n", sample, smoothCm, (unsigned)nearRun, NEAR_N);
+    if (nearRun < NEAR_N) return;
+    float lo = nearVals[0], hi = nearVals[0], sum = 0;
+    for (int i = 0; i < NEAR_N; i++) {
+      if (nearVals[i] < lo) lo = nearVals[i];
+      if (nearVals[i] > hi) hi = nearVals[i];
+      sum += nearVals[i];
+    }
+    if (hi - lo > 1.5f) {  // drifting, not agreeing: drop the oldest and keep collecting
+      for (int i = 1; i < NEAR_N; i++) nearVals[i - 1] = nearVals[i];
+      nearRun = NEAR_N - 1;
+      return;
+    }
+    // Snap. Seed the ring with the agreeing batches so the reading is steady
+    // right away instead of reporting "unsteady" for another ~10 s.
+    LOG("NEAR snap to %.1f cm (was %.1f)\n", sum / NEAR_N, smoothCm);
+    distN = 0;
+    distI = 0;
+    for (int i = 0; i < NEAR_N; i++) {
+      distRing[distI] = nearVals[i];
+      distI = (distI + 1) % DIST_RING;
+      distN++;
+    }
+    distRing[distI] = sample;
+    distI = (distI + 1) % DIST_RING;
+    distN++;
+    smoothCm = sum / NEAR_N;
+    spreadCm = hi - lo;
+    outRun = 0;
+    outAnchor = NAN;
+    riseRun = 0;
+    riseAnchor = NAN;
+    nearRun = 0;
+    lastAccept = now;
+    readingStable = true;
+    tightSince = now - 1500;
+    return;
+  }
+  nearRun = 0;
   acceptSample(sample, span, now);
+}
+
+// No accepted sample for FAULT_MS: drop the stale value so nothing shows or
+// sends it as a live reading. "ok" stays 0, "fault" is 1, cm and pct go to -1
+// (the alarm node and the Android app already read -1 as "no value").
+static void serviceFault(uint32_t now) {
+  const bool bad = (uint32_t)(now - lastAccept) > FAULT_MS;  // lastAccept 0: none since boot
+  if (bad && !sensorFault) {
+    sensorFault = true;
+    smoothCm = NAN;
+    distN = 0;
+    distI = 0;
+    readingStable = false;
+    tightSince = 0;
+    outRun = 0;
+    outAnchor = NAN;
+    riseRun = 0;
+    riseAnchor = NAN;
+    nearRun = 0;
+    LOGLN("FAULT: no valid echo for 30 s, reading invalid");
+  } else if (!bad && sensorFault) {
+    sensorFault = false;
+    LOGLN("FAULT cleared");
+  }
+}
+
+// One status line every 5 s: enough to see the filter state over USB.
+static void logRangeStatus(uint32_t now) {
+  static uint32_t last = 0;
+  if (now - last < 5000) return;
+  last = now;
+  LOG("RANGE sm=%.1f raw=%.1f spread=%.1f stable=%d fault=%d lvl=%d fw=%s\n", isnan(smoothCm) ? -1.0f : smoothCm,
+      isnan(rawCm) ? -1.0f : rawCm, spreadCm, readingStable ? 1 : 0, sensorFault ? 1 : 0, levelWet ? 1 : 0,
+      FW_VERSION);
 }
 
 static bool levelIsWet(uint32_t now) {
@@ -834,27 +951,49 @@ static bool levelIsWet(uint32_t now) {
   return wet;
 }
 
-static void pollConsole() {
-  static char line[32];
-  static uint8_t len = 0;
-  while (Serial0.available()) {
-    int c = Serial0.read();
+// Console lines (UART0 and USB CDC): "DEBUG 1" / "DEBUG 0" toggles raw ping logs.
+// "RESET" clears the settings, and is accepted only on UART0 as before.
+static void handleLine(const char* line, bool fromUart) {
+  if (fromUart && !strcasecmp(line, "RESET")) {
+    clearCfg();
+    ESP.restart();
+  } else if (!strcasecmp(line, "DEBUG 1")) {
+    dbgRaw = true;
+    LOGLN("debug raw ping: on");
+  } else if (!strcasecmp(line, "DEBUG 0")) {
+    dbgRaw = false;
+    LOGLN("debug raw ping: off");
+  }
+}
+
+static void pollPort(Stream& port, char* line, uint8_t& len, bool fromUart) {
+  while (port.available()) {
+    int c = port.read();
     if (c == '\n') {
       line[len] = 0;
-      if (!strcasecmp(line, "RESET")) {
-        clearCfg();
-        ESP.restart();
-      }
+      handleLine(line, fromUart);
       len = 0;
-    } else if (c != '\r' && len < sizeof(line) - 1) {
+    } else if (c != '\r' && len < 31) {
       line[len++] = (char)c;
     }
   }
 }
 
+static void pollConsole() {
+  static char uartLine[32];
+  static uint8_t uartLen = 0;
+  static char usbLine[32];
+  static uint8_t usbLen = 0;
+  pollPort(Serial0, uartLine, uartLen, true);
+  pollPort(Serial, usbLine, usbLen, false);
+}
+
 void setup() {
   Serial0.begin(115200);
+  Serial.begin(115200);
+  Serial.setTxTimeoutMs(10);  // never stall the loop when no USB host is reading
   delay(200);
+  LOG("boot %s\n", FW_VERSION);
   pageErr[0] = 0;
   pinMode(PIN_TRIG, OUTPUT);
   pinMode(PIN_ECHO, INPUT);
@@ -900,6 +1039,8 @@ void loop() {
     sampleBoardTemp();
   }
   serviceRange(now);
+  serviceFault(now);
+  logRangeStatus(now);
   if (cfg.mode != MODE_NONE && (lastSend == 0 || now - lastSend >= SEND_MS)) {
     lastSend = now;
     sendStatus(smoothCm, reportedPercent(), reportedOk());

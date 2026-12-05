@@ -46,6 +46,17 @@ static void setMuted(bool on) {
   }
 }
 static bool everConnected = false;
+// Firmware version, printed at boot.
+#define FW_VERSION "alarm-2026.12.05-fix1"
+// When the tank reports ok:0 (unsteady or no echo) the alarm keeps the last zone
+// for SENSOR_HOLD_MS, so a wavy surface does not silence the 95% alarm or drop
+// the relay. After that it shows ERR and beeps a distinct sensor-fault pattern.
+static const uint32_t SENSOR_HOLD_MS = 15000;
+static bool sensorFaultActive = false;
+static uint32_t badSince = 0;
+// 4 very short beeps, then a pause of 8 s, repeated until mute. Different from the
+// level patterns (2, 3 or long beeps).
+static const BeepPat FAULT_PAT = {4, 60, 100, 8000, 0};
 static char ipBuf[16];
 static char modeIpBuf[16];
 
@@ -54,6 +65,7 @@ struct TankStatus {
   float cm = NAN;
   bool level = false;
   bool fresh = true;
+  bool fault = false;
   uint32_t lastRx = 0;
 };
 static TankStatus tank;
@@ -100,7 +112,8 @@ static void drawLive(float pct, float cm, bool borderOn) {
   }
   char top[8];
   char bot[12];
-  if (!havePct) snprintf(top, sizeof(top), "--%%");
+  if (sensorFaultActive && !tank.level) snprintf(top, sizeof(top), "ERR");
+  else if (!havePct) snprintf(top, sizeof(top), "--%%");
   else snprintf(top, sizeof(top), "%d%%", p);
   if (isnan(cm) || cm < 0) snprintf(bot, sizeof(bot), "--");
   else snprintf(bot, sizeof(bot), "%d cm", (int)(cm + 0.5f));
@@ -193,6 +206,8 @@ static bool parseStatus(const char* json) {
   tank.cm = cm < 0 ? NAN : cm;
   const char* okp = strstr(json, "\"ok\":");
   tank.fresh = okp ? atoi(okp + 5) != 0 : true;
+  const char* fp = strstr(json, "\"fault\":");
+  tank.fault = fp && atoi(fp + 8) != 0;
   const char* lp = strstr(json, "\"lvl\":");
   tank.level = lp && atoi(lp + 6) != 0;
   if (tank.level) {
@@ -221,10 +236,20 @@ static int updateZone() {
     return heldZone;
   }
   if (heldZone == 5) heldZone = 0;
-  if (!tank.fresh || isnan(tank.pct)) {
-    heldZone = 0;
+  const bool linkedNow = tank.lastRx && millis() - tank.lastRx < 25000;
+  if (!tank.fresh || tank.fault || isnan(tank.pct)) {
+    // Bad data: keep the last zone for a while instead of going silent.
+    const uint32_t t = millis();
+    if (!badSince) badSince = t;
+    if (!linkedNow || (uint32_t)(t - badSince) >= SENSOR_HOLD_MS) {
+      if (!sensorFaultActive && linkedNow) Serial.println("SENSOR fault: tank data bad, holding stopped");
+      sensorFaultActive = linkedNow;  // link loss is shown by the disconnected screen
+      heldZone = 0;
+    }
     return heldZone;
   }
+  badSince = 0;
+  sensorFaultActive = false;
   const float pct = tank.pct;
   int raw = 0;
   if (pct >= remote.critPct) raw = 4;
@@ -297,8 +322,9 @@ static uint32_t zoneStart = 0;
 
 static bool alarmSound(uint32_t now, bool* busy) {
   const int zone = updateZone();
-  if (zone != zoneMark) {
-    zoneMark = zone;
+  const int mark = (zone == 0 && sensorFaultActive) ? 6 : zone;  // 6 = sensor fault
+  if (mark != zoneMark) {
+    zoneMark = mark;
     zoneStart = now;
   }
   if (busy) *busy = false;
@@ -306,6 +332,7 @@ static bool alarmSound(uint32_t now, bool* busy) {
     if (busy) *busy = true;
     return true;
   }
+  if (mark == 6) return patternSound(FAULT_PAT, now - zoneStart, busy);
   const BeepPat* p = zonePat(zone);
   if (!p) return false;
   return patternSound(*p, now - zoneStart, busy);
@@ -419,6 +446,9 @@ static String statusJson() {
   s += relayHigh ? "1" : "0";
   s += ",\"out\":";
   s += relayOut ? "1" : "0";
+  s += ",\"fault\":";
+  s += sensorFaultActive ? "1" : "0";
+  s += ",\"fw\":\"" FW_VERSION "\"";
   s += "}";
   return s;
 }
@@ -938,6 +968,7 @@ void setup() {
   startRadio();
   startHttp();
   drawIpScreen();
+  Serial.printf("boot %s\n", FW_VERSION);
   Serial.printf("open http://%s:%u\n", bleIp(), HTTP_PORT);
   Serial.println("touch GPIO33: hold 2s = mute or alarm reset");
 }
@@ -987,11 +1018,14 @@ void loop() {
     Serial.println(muted ? "mute" : "alarm reset");
   }
   if (held && (uint32_t)(now - lastHigh) >= 500) held = false;
-  if (!tank.level && !isnan(tank.pct) && !isnan(prevPct) && prevPct >= remote.resetPct && tank.pct < remote.resetPct && muted) {
+  // Auto-reset the mute only on good data: a false low reading from an unsteady
+  // sensor (ok:0 or fault) must not re-arm the alarm.
+  const bool goodData = tank.fresh && !tank.fault && !isnan(tank.pct);
+  if (goodData && !tank.level && !isnan(prevPct) && prevPct >= remote.resetPct && tank.pct < remote.resetPct && muted) {
     muted = false;
     Serial.println("auto reset");
   }
-  if (!isnan(tank.pct)) prevPct = tank.pct;
+  if (goodData) prevPct = tank.pct;
 
   const uint32_t rxNow = millis();
   uint32_t age = 0xFFFFFFFFu;
