@@ -23,13 +23,31 @@ import androidx.compose.ui.graphics.PathEffect
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.drawscope.clipRect
+import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.drawText
+import androidx.compose.ui.text.rememberTextMeasurer
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import kotlin.math.sin
 
 @Composable
-fun TankGraphic(percent: Float?, sensorOn: Boolean) {
-    val animated by animateFloatAsState(
-        targetValue = percent?.coerceIn(0f, 100f) ?: 0f,
+fun TankGraphic(
+    percent: Float?,
+    sensorOn: Boolean,
+    distanceCm: Float? = null,
+    emptyCm: Float? = null,
+    fullCm: Float? = null,
+) {
+    val totalCm = 100f
+    val blindCm = 20f
+    val usefulSpan = 80f
+    val targetCm = when {
+        distanceCm != null -> distanceCm.coerceIn(blindCm, totalCm)
+        percent != null -> blindCm + (1f - percent.coerceIn(0f, 100f) / 100f) * usefulSpan
+        else -> totalCm
+    }
+    val animatedCm by animateFloatAsState(
+        targetValue = targetCm,
         animationSpec = tween(900),
         label = "water",
     )
@@ -52,54 +70,117 @@ fun TankGraphic(percent: Float?, sensorOn: Boolean) {
         animationSpec = infiniteRepeatable(tween(850), RepeatMode.Reverse),
         label = "led",
     )
-    Canvas(modifier = Modifier.fillMaxWidth().height(430.dp)) {
-        val rx = size.width * 0.27f
-        val ry = rx * 0.30f
-        val cx = size.width * 0.40f
-        val top = size.height * 0.16f
-        val bottom = size.height * 0.88f
+        val labels = rememberTextMeasurer()
+        val echo by motion.animateFloat(
+            initialValue = 0f,
+            targetValue = 1f,
+            animationSpec = infiniteRepeatable(tween(1600, easing = LinearEasing), RepeatMode.Restart),
+            label = "echo",
+        )
+    Canvas(modifier = Modifier.fillMaxWidth().height(520.dp)) {
+        val left = size.width * 0.40f
+        val right = size.width * 0.94f
+        val top = size.height * 0.14f
+        val bottom = size.height * 0.90f
+        val bodyW = right - left
         val bodyH = bottom - top
-        val left = cx - rx
-        val right = cx + rx
-        val wall = 16f
+        val wall = 10f
         val innerLeft = left + wall
         val innerRight = right - wall
-        val innerTop = top + 2f
-        val innerBottom = bottom - 6f
+        val innerTop = top + wall
+        val innerBottom = bottom - wall
         val innerH = innerBottom - innerTop
 
-        drawOval(
-            color = Color(0x66000000),
-            topLeft = Offset(left - 8f, bottom - ry * 0.15f),
-            size = Size(rx * 2.35f, ry * 1.7f),
+        val shell = Path().apply {
+            moveTo(left, bottom - 10f)
+            lineTo(left, top + 46f)
+            quadraticTo(left - 6f, top + 12f, left - 18f, top - 10f)
+            lineTo(right + 18f, top - 10f)
+            quadraticTo(right + 6f, top + 12f, right, top + 46f)
+            lineTo(right, bottom - 10f)
+            close()
+        }
+        drawPath(shell, Color(0xFF102833))
+        drawPath(shell, Color(0xFFE7EEF1), style = Stroke(width = 4f))
+        drawRoundRect(
+            color = Color(0xFFD7E0E4),
+            topLeft = Offset(left - 22f, top - 18f),
+            size = Size(bodyW + 44f, 16f),
+            cornerRadius = CornerRadius(3f, 3f),
         )
-        drawOval(
-            brush = Brush.verticalGradient(listOf(Color(0xFF6E8792), Color(0xFF24343C))),
-            topLeft = Offset(left, bottom - ry),
-            size = Size(rx * 2f, ry * 2f),
+        val mid = (left + right) / 2f
+        val lidW = bodyW * 0.46f
+        drawRoundRect(
+            color = Color(0xFFF4F7F8),
+            topLeft = Offset(mid - lidW / 2f, top - 58f),
+            size = Size(lidW, 44f),
+            cornerRadius = CornerRadius(12f, 12f),
         )
-        drawRect(
-            brush = Brush.horizontalGradient(
-                0f to Color(0xFF607680),
-                0.16f to Color(0xFFC5D6DC),
-                0.34f to Color(0xFFF4FBFD),
-                0.62f to Color(0xFF9BB4BE),
-                1f to Color(0xFF3E555F),
-                startX = left,
-                endX = right,
-            ),
-            topLeft = Offset(left, top),
-            size = Size(rx * 2f, bodyH),
+        drawRoundRect(
+            color = Color(0xFF90A4AE),
+            topLeft = Offset(mid - lidW / 2f, top - 58f),
+            size = Size(lidW, 44f),
+            cornerRadius = CornerRadius(12f, 12f),
+            style = Stroke(width = 3f),
         )
-        for (rib in 1..4) {
-            val y = top + bodyH * rib / 5f
-            drawLine(Color(0x33202A30), Offset(left + 2f, y), Offset(right - 2f, y), strokeWidth = 3f)
-            drawLine(Color(0x55FFFFFF), Offset(left + 2f, y + 3f), Offset(right - 2f, y + 3f), strokeWidth = 1.5f)
+        drawRoundRect(
+            color = Color(0xFFB0BEC5),
+            topLeft = Offset(mid - lidW / 2f + 12f, top - 46f),
+            size = Size(lidW - 24f, 18f),
+            cornerRadius = CornerRadius(8f, 8f),
+            style = Stroke(width = 2f),
+        )
+        drawRoundRect(
+            color = Color(0xFFCFD8DC),
+            topLeft = Offset(mid - 12f, top - 70f),
+            size = Size(24f, 16f),
+            cornerRadius = CornerRadius(4f, 4f),
+        )
+        drawRoundRect(
+            color = Color(0xFF9AA8B0),
+            topLeft = Offset(left + 10f, bottom - 12f),
+            size = Size(bodyW - 20f, 14f),
+            cornerRadius = CornerRadius(3f, 3f),
+        )
+        fun yOf(cm: Float) = top + bodyH * (cm / totalCm).coerceIn(0f, 1f)
+        val note = TextStyle(color = Color(0xFFB0BEC5), fontSize = 8.sp)
+        val totalX = left - 168f
+        val usefulX = left - 28f
+        drawText(labels, "total", Offset(totalX - 4f, top - 28f), note)
+        drawLine(Color(0xFF90A4AE), Offset(totalX, top), Offset(totalX, bottom), strokeWidth = 1.5f)
+        for (cm in 0..totalCm.toInt()) {
+            val y = top + bodyH * cm / totalCm
+            val major = cm % 10 == 0
+            drawLine(
+                Color(0xFF90A4AE),
+                Offset(totalX, y),
+                Offset(totalX + if (major) 9f else 4f, y),
+                strokeWidth = if (major) 1.5f else 1f,
+            )
+            if (major) drawText(labels, cm.toString(), Offset(totalX - 24f, y - 5f), note)
+        }
+        val usefulTop = yOf(blindCm)
+        drawText(labels, "useful", Offset(usefulX - 4f, usefulTop - 16f), note)
+        drawLine(Color(0xFF80CBC4), Offset(usefulX, usefulTop), Offset(usefulX, bottom), strokeWidth = 1.5f)
+        for (cm in 0..usefulSpan.toInt()) {
+            val y = usefulTop + (bottom - usefulTop) * cm / usefulSpan
+            val major = cm % 10 == 0
+            drawLine(
+                Color(0xFF80CBC4),
+                Offset(usefulX, y),
+                Offset(usefulX + if (major) 9f else 4f, y),
+                strokeWidth = if (major) 1.5f else 1f,
+            )
+            if (major) drawText(labels, cm.toString(), Offset(usefulX - 22f, y - 5f), note)
+        }
+        val usefulY = innerTop + innerH * (blindCm / totalCm)
+        val level = innerTop + innerH * (animatedCm / totalCm)
+        if (level > usefulY + 16f) {
+            drawText(labels, "empty", Offset(left + 14f, usefulY + 6f), note)
         }
 
         val spanX = (innerRight - innerLeft).coerceAtLeast(1f)
         val amp = 5.5f
-        val level = innerBottom - innerH * (animated / 100f)
         fun along(x: Float) = (x - innerLeft) / spanX
         fun surfaceAt(x: Float): Float {
             val t = along(x)
@@ -108,13 +189,19 @@ fun TankGraphic(percent: Float?, sensorOn: Boolean) {
 
         clipRect(innerLeft, innerTop, innerRight, innerBottom) {
             drawRect(
+                color = Color(0xFF0B141A),
+                topLeft = Offset(innerLeft, innerTop),
+                size = Size(innerRight - innerLeft, (usefulY - innerTop).coerceAtLeast(0f)),
+            )
+            drawRect(
                 brush = Brush.horizontalGradient(
                     listOf(Color(0xFF163848), Color(0xFF245066), Color(0xFF142E3C)),
                 ),
-                topLeft = Offset(innerLeft, innerTop),
-                size = Size(innerRight - innerLeft, innerH),
+                topLeft = Offset(innerLeft, usefulY),
+                size = Size(innerRight - innerLeft, (innerBottom - usefulY).coerceAtLeast(0f)),
             )
-            if (percent != null) {
+            if (percent != null || distanceCm != null) {
+                clipRect(innerLeft, usefulY, innerRight, innerBottom) {
                 val water = Path().apply {
                     moveTo(innerLeft, innerBottom)
                     lineTo(innerLeft, surfaceAt(innerLeft))
@@ -184,8 +271,9 @@ fun TankGraphic(percent: Float?, sensorOn: Boolean) {
                     }
                 }
                 drawPath(ripple, Color(0x66FFFFFF), style = Stroke(width = 1.5f, cap = StrokeCap.Round))
+                }
             }
-            val mark = top + bodyH * 0.16f
+            val mark = usefulY
             drawLine(
                 color = if (sensorOn) Color(0x99FF8A80) else Color(0x66B0BEC5),
                 start = Offset(innerLeft, mark),
@@ -195,47 +283,37 @@ fun TankGraphic(percent: Float?, sensorOn: Boolean) {
             )
         }
 
-        drawRect(
-            brush = Brush.horizontalGradient(
-                listOf(Color(0x66FFFFFF), Color(0x00FFFFFF)),
-                startX = left + rx * 0.18f,
-                endX = left + rx * 0.62f,
-            ),
-            topLeft = Offset(left, top),
-            size = Size(rx * 0.42f, bodyH),
+        val sensor = Offset(mid, top + 8f)
+        val blindY = top + bodyH * (blindCm / totalCm)
+        drawRoundRect(
+            color = Color(0xFF263238),
+            topLeft = Offset(sensor.x - 18f, sensor.y - 12f),
+            size = Size(36f, 18f),
+            cornerRadius = CornerRadius(4f, 4f),
         )
-        drawLine(Color(0xAA1B2A32), Offset(right - 1f, top), Offset(right - 1f, bottom), strokeWidth = 3f)
-        drawLine(Color(0x88202A30), Offset(left, top), Offset(left, bottom), strokeWidth = 2f)
-
-        drawOval(
-            brush = Brush.verticalGradient(listOf(Color(0xFFF7FCFD), Color(0xFF8AA3AD))),
-            topLeft = Offset(left - 6f, top - ry),
-            size = Size(rx * 2f + 12f, ry * 2f),
-        )
-        drawOval(
-            color = Color(0xFF102833),
-            topLeft = Offset(left + wall * 0.7f, top - ry * 0.62f),
-            size = Size(rx * 2f - wall * 1.4f, ry * 1.25f),
-        )
-        if (percent != null && animated > 90f) {
-            drawOval(
-                color = Color(0xFF7FD4F5),
-                topLeft = Offset(left + wall, top - ry * 0.45f),
-                size = Size(rx * 2f - wall * 2f, ry * 0.9f),
-            )
+        drawCircle(Color(0xFF80DEEA), 4f, Offset(sensor.x, sensor.y + 2f))
+        val spread = (innerRight - innerLeft) / 2f - 6f
+        val cone = Path().apply {
+            moveTo(sensor.x, sensor.y + 6f)
+            lineTo(sensor.x - spread, blindY)
+            lineTo(sensor.x + spread, blindY)
+            close()
         }
-        drawOval(
-            brush = Brush.verticalGradient(listOf(Color(0xFFFFFFFF), Color(0xFFB7C9D0))),
-            topLeft = Offset(left + rx * 0.28f, top - ry * 1.35f),
-            size = Size(rx * 1.15f, ry * 1.15f),
-        )
-        val puck = Offset(cx - rx * 0.05f, top - ry * 0.85f)
-        drawOval(Color(0xFF263238), Offset(puck.x - 18f, puck.y - 7f), Size(36f, 16f))
-        drawOval(Color(0xFF0D1B22), Offset(puck.x - 8f, puck.y - 3f), Size(16f, 8f))
-        drawCircle(Color(0xFF90A4AE), 2.2f, Offset(puck.x - 3f, puck.y + 1f))
-        drawCircle(Color(0xFF90A4AE), 2.2f, Offset(puck.x + 4f, puck.y + 1f))
+        drawPath(cone, Color(0x2280DEEA))
+        drawLine(Color(0x6680DEEA), Offset(sensor.x, sensor.y + 6f), Offset(sensor.x - spread, blindY), strokeWidth = 1.5f)
+        drawLine(Color(0x6680DEEA), Offset(sensor.x, sensor.y + 6f), Offset(sensor.x + spread, blindY), strokeWidth = 1.5f)
+        for (band in 0 until 5) {
+            val t = (echo + band * 0.2f) % 1f
+            val y = sensor.y + 8f + (blindY - sensor.y - 8f) * t
+            val half = 8f + (spread - 8f) * t
+            val arc = Path().apply {
+                moveTo(sensor.x - half, y)
+                quadraticTo(sensor.x, y + 10f, sensor.x + half, y)
+            }
+            drawPath(arc, Color(0xFFB2EBF2).copy(alpha = 0.9f - t * 0.55f), style = Stroke(width = 2.5f))
+        }
 
-        val y = top + bodyH * 0.16f
+        val y = usefulY
         drawRoundRect(
             color = Color(0xFF37474F),
             topLeft = Offset(right - 8f, y - 22f),

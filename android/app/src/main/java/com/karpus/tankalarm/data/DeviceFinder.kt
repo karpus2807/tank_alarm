@@ -33,17 +33,27 @@ class DeviceFinder(context: Context) {
     data class Hit(val role: String, val url: String, val macs: String, val confirmed: Boolean)
 
     suspend fun find(): List<Hit> = withContext(Dispatchers.IO) {
+        val prefix = lanPrefix()
         val found = linkedMapOf<String, Hit>()
-        coroutineScope {
-            val udp = async { listenUdp() }
-            val http = async { sweepLan() }
-            (udp.await() + http.await()).forEach { hit ->
-                val current = found[hit.role]
-                if (current == null || (hit.confirmed && !current.confirmed)) found[hit.role] = hit
+        listenUdp().groupBy { it.role }.forEach { (role, hits) ->
+            val ordered = hits.sortedByDescending { prefix != null && it.url.startsWith("http://$prefix.") }
+            for (hit in ordered) {
+                val body = get("${hit.url}/api/status") ?: continue
+                val checked = classify(body, ipOf(hit.url), fromUdp = false) ?: continue
+                if (checked.role != role) continue
+                found[role] = hit.copy(confirmed = true)
+                break
+            }
+        }
+        if (found.size < 2) {
+            sweepLan().forEach { hit ->
+                if (hit.role !in found) found[hit.role] = hit
             }
         }
         found.values.toList()
     }
+
+    private fun ipOf(url: String): String = url.removePrefix("http://").substringBefore(":").substringBefore("/")
 
     private fun listenUdp(): List<Hit> {
         val wifi = app.getSystemService(WifiManager::class.java)
@@ -68,7 +78,7 @@ class DeviceFinder(context: Context) {
                 }
                 val text = String(packet.data, 0, packet.length, Charsets.UTF_8)
                 val ip = packet.address?.hostAddress ?: continue
-                classify(text, ip, fromUdp = true)?.let { hits.putIfAbsent(it.role, it) }
+                classify(text, ip, fromUdp = true)?.let { hits["${it.role}@$ip"] = it }
             }
         } catch (_: Exception) {
         } finally {

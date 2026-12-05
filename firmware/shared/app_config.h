@@ -444,7 +444,7 @@ inline String portalPage(bool tank, const Cfg& c, const char* hotspotIp, const c
   s += "<p><button type=submit>Save and reboot</button></p></form>";
   if (tank) {
     s += "<h3>Ultrasonic calibration</h3>";
-    s += "<p>Sensor is on top of a 140 cm tank. Empty cm is about 140. Full cm is often 20 to 30. Current % is how full the tank looks right now. Calibration measures for a few seconds and saves only when every reading stays within 1.5 cm. No echo, or a jumping sensor, is rejected. The level sensor is not used here.</p>";
+    s += "<p>Type how full the tank is right now. Calibration measures until the echo stays still, then moves empty and full by the same amount. The useful height does not change, and each centimetre keeps the same percent. No echo, or a jumping sensor, is rejected. The level sensor is not used here.</p>";
     s += "<form method=POST action=/calibrate>Empty cm <input name=cempty value='";
     s += String(c.emptyCm, 1);
     s += "'> Full cm <input name=cfull value='";
@@ -479,6 +479,7 @@ inline String portalPage(bool tank, const Cfg& c, const char* hotspotIp, const c
   s += "<script>async function tick(){try{let j=await (await fetch('/api/status')).json();let t='mode '+j.mode+'\\nIP '+j.ip+'\\nhotspot '+j.ap+'\\n';";
   s += "t+='distance '+(j.cm<0?'--':j.cm+' cm')+'\\n';";
   s += "if(j.raw!=null)t+='raw '+(j.raw<0?'no echo':j.raw+' cm')+'\\n';";
+  s += "if(j.trim!=null)t+='trim '+j.trim+' cm\\n';";
   s += "t+='level '+(j.pct<0?'--':j.pct+' %')+'\\n';";
   s += "if(j.lvl!=null)t+='level sensor '+j.lvl+'\\n';";
   s += "if(j.temp!=null && j.temp>=0)t+='board '+j.temp+' C\\n';";

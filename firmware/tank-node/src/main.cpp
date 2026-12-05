@@ -43,6 +43,9 @@ static uint32_t tightSince = 0;
 static uint32_t lastAccept = 0;
 static float outAnchor = NAN;
 static uint8_t outRun = 0;
+static float riseAnchor = NAN;
+static uint8_t riseRun = 0;
+static float trimCm = 0;
 static bool levelWet = false;
 static float boardC = NAN;
 
@@ -199,6 +202,22 @@ static float distanceToPercent(float cm) {
   return pct;
 }
 
+static void loadTrim() {
+  Preferences prefs;
+  if (!prefs.begin("cfg", true)) return;
+  trimCm = prefs.getFloat("trim", 0);
+  prefs.end();
+  if (trimCm > 25.0f) trimCm = 25.0f;
+  if (trimCm < -25.0f) trimCm = -25.0f;
+}
+
+static void saveTrim() {
+  Preferences prefs;
+  if (!prefs.begin("cfg", false)) return;
+  prefs.putFloat("trim", trimCm);
+  prefs.end();
+}
+
 static float reportedPercent() {
   if (levelWet) return 100.0f;
   return distanceToPercent(smoothCm);
@@ -236,6 +255,10 @@ static String statusJson() {
   s += (alarmSeen && millis() - alarmSeen < 20000) ? "1" : "0";
   s += ",\"temp\":";
   s += isnan(boardC) ? "-1" : String(boardC, 1);
+  s += ",\"empty\":";
+  s += String(cfg.emptyCm, 1);
+  s += ",\"full\":";
+  s += String(cfg.fullCm, 1);
   s += "}";
   return s;
 }
@@ -297,7 +320,8 @@ static bool calibrateFrom(float emptyCm, float fullCm, float nowPct, char* err, 
   }
   float measured = 0;
   if (!captureLevel(&measured, err, errN)) return false;
-  const float expected = emptyCm - (nowPct / 100.0f) * (emptyCm - fullCm);
+  const float span = emptyCm - fullCm;
+  const float expected = emptyCm - (nowPct / 100.0f) * span;
   const float offset = measured - expected;
   if (fabsf(offset) > 25.0f) {
     snprintf(err, errN, "Reading %.1f cm is too far from %d%%", measured, (int)(nowPct + 0.5f));
@@ -311,7 +335,9 @@ static bool calibrateFrom(float emptyCm, float fullCm, float nowPct, char* err, 
   }
   cfg.emptyCm = newEmpty;
   cfg.fullCm = newFull;
+  trimCm = 0;
   saveCfg(cfg);
+  saveTrim();
   distN = 0;
   distI = 0;
   smoothCm = measured;
@@ -321,7 +347,9 @@ static bool calibrateFrom(float emptyCm, float fullCm, float nowPct, char* err, 
   lastAccept = tightSince;
   outRun = 0;
   outAnchor = NAN;
-  snprintf(err, errN, "Calibrated at %.1f cm. Empty %.1f, full %.1f", measured, newEmpty, newFull);
+  riseRun = 0;
+  riseAnchor = NAN;
+  snprintf(err, errN, "Echo %.1f cm is %d%%. Span stays %.1f cm", measured, (int)(nowPct + 0.5f), span);
   return true;
 }
 
@@ -347,6 +375,8 @@ static void handleSave() {
     n++;
   }
   char err[80];
+  const float oldEmpty = cfg.emptyCm;
+  const float oldFull = cfg.fullCm;
   if (!applyFields(cfg, true, fields, n, err, sizeof(err))) {
     strncpy(pageErr, err, sizeof(pageErr) - 1);
     pageErr[sizeof(pageErr) - 1] = 0;
@@ -355,6 +385,10 @@ static void handleSave() {
     return;
   }
   saveCfg(cfg);
+  if (fabsf(cfg.emptyCm - oldEmpty) > 0.05f || fabsf(cfg.fullCm - oldFull) > 0.05f) {
+    trimCm = 0;
+    saveTrim();
+  }
   server.send(200, "text/html", "<p>Saved. Rebooting into the selected mode.</p>");
   armReboot();
 }
@@ -570,6 +604,13 @@ static void sendStatus(float cm, float pct, bool ok) {
   }
 }
 
+// 58.2 us per cm is the round trip near 20 C.
+// When an air-temperature sensor is added, only this function should change.
+static float echoUsToCm(unsigned long us) {
+  if (us < 200 || us > 30000) return NAN;
+  return (float)us / 58.2f;
+}
+
 // Closer than 20 cm is treated as the probe ringing, not water.
 static bool echoOk(float d, bool calibrate) {
   if (!(d >= 20.0f && d <= 450.0f)) return false;
@@ -588,69 +629,120 @@ static float pingCm() {
   delayMicroseconds(20);
   digitalWrite(PIN_TRIG, LOW);
   const unsigned long us = pulseIn(PIN_ECHO, HIGH, 25000UL);
-  if (us < 200 || us > 30000) {
+  const float cm = echoUsToCm(us);
+  if (isnan(cm)) {
     rawCm = NAN;
     return NAN;
   }
-  rawCm = us / 58.2f;
+  rawCm = cm;
   if (us < 1164 || us > 24000) return NAN;
   return rawCm;
 }
 
-// Seven pings, 65 ms apart. Median, not the average. A mixed burst is dropped.
-// 0 = good median. 1 = no echo. 2 = the burst jumped.
-static int burstMedian(float* median, float* span, bool calibrate = false) {
-  float raw[7];
-  int n = 0;
-  for (int i = 0; i < 7; i++) {
-    const float d = pingCm();
-    if (echoOk(d, calibrate)) raw[n++] = d;
-    if (i + 1 < 7) delay(65);
+static const int HIGH_N = 21;
+static const int COLLECT_MAX = 60;
+static const uint32_t PING_GAP_MS = 60;
+
+// The nearer echo is a second reflection. Keep the farther cluster.
+static int higherSide(const float* in, int n, float* out, int cap, bool* splitOut) {
+  if (splitOut) *splitOut = false;
+  if (n <= 0) return 0;
+  float sorted[COLLECT_MAX];
+  const int m = n < COLLECT_MAX ? n : COLLECT_MAX;
+  for (int i = 0; i < m; i++) sorted[i] = in[i];
+  sortFloats(sorted, m);
+  int split = -1;
+  float bestGap = 2.0f;
+  for (int i = 2; i <= m - 4; i++) {
+    const float gap = sorted[i + 1] - sorted[i];
+    if (gap > bestGap) {
+      bestGap = gap;
+      split = i;
+    }
   }
-  if (n < 4) return 1;
-  sortFloats(raw, n);
-  const float width = quantile(raw, n, 0.75f) - quantile(raw, n, 0.25f);
-  if (width > 8.0f) return 2;
-  *median = quantile(raw, n, 0.5f);
-  *span = width;
-  return 0;
+  int written = 0;
+  if (split >= 0) {
+    if (splitOut) *splitOut = true;
+    const float cut = sorted[split];
+    for (int i = 0; i < n && written < cap; i++) {
+      if (in[i] > cut) out[written++] = in[i];
+    }
+    return written;
+  }
+  for (int i = 0; i < n && written < cap; i++) out[written++] = in[i];
+  return written;
 }
 
-// Three separate bursts must land within 1.5 cm. Used only by Calibrate.
-static bool captureLevel(float* measured, char* err, size_t errN) {
-  float shot[3];
-  float span = 0;
-  for (int i = 0; i < 3; i++) {
-    const int rc = burstMedian(&shot[i], &span, true);
-    if (rc == 1) {
-      snprintf(err, errN, "No echo from the water. Check the sensor, then try again");
-      return false;
-    }
-    if (rc != 0 || span > 2.5f) {
-      snprintf(err, errN, "Sensor is jumping. Keep the water still and try again");
-      return false;
-    }
-    if (i + 1 < 3) delay(80);
+// Median, reject readings far from it, then average what remains.
+static bool robustDistance(const float* in, int n, float* value, float* span) {
+  if (n < 8 || n > HIGH_N) return false;
+  float work[HIGH_N];
+  for (int i = 0; i < n; i++) work[i] = in[i];
+  sortFloats(work, n);
+  const float med = quantile(work, n, 0.5f);
+  float dev[HIGH_N];
+  for (int i = 0; i < n; i++) dev[i] = fabsf(work[i] - med);
+  sortFloats(dev, n);
+  float limit = quantile(dev, n, 0.5f) * 3.0f;
+  if (limit < 0.4f) limit = 0.4f;
+  float kept[HIGH_N];
+  int k = 0;
+  for (int i = 0; i < n; i++) {
+    if (fabsf(work[i] - med) <= limit) kept[k++] = work[i];
   }
-  sortFloats(shot, 3);
-  if (shot[2] - shot[0] > 1.5f) {
-    snprintf(err, errN, "Reading moved during calibration. Try again");
-    return false;
-  }
-  *measured = shot[1];
+  if (k < 5) return false;
+  sortFloats(kept, k);
+  int trim = k / 10;
+  if (trim < 1 && k >= 8) trim = 1;
+  if (k - 2 * trim < 3) trim = 0;
+  float sum = 0;
+  for (int i = trim; i < k - trim; i++) sum += kept[i];
+  *value = sum / (float)(k - 2 * trim);
+  *span = kept[k - trim - 1] - kept[trim];
   return true;
 }
 
-static void pushDistance(uint32_t now) {
-  float sample = 0;
-  float span = 0;
-  if (burstMedian(&sample, &span) != 0) {
-    if (lastAccept && now - lastAccept > 8000) {
-      readingStable = false;
-      tightSince = 0;
-    }
-    return;
+static bool blockingBatch(float* value, float* span, bool calibrate) {
+  float valid[COLLECT_MAX];
+  float high[COLLECT_MAX];
+  int n = 0;
+  for (int i = 0; i < COLLECT_MAX && higherSide(valid, n, high, COLLECT_MAX, nullptr) < HIGH_N; i++) {
+    const float d = pingCm();
+    if (echoOk(d, calibrate) && n < COLLECT_MAX) valid[n++] = d;
+    if (i + 1 < COLLECT_MAX) delay(PING_GAP_MS);
   }
+  float use[HIGH_N];
+  const int hn = higherSide(valid, n, high, COLLECT_MAX, nullptr);
+  const int useN = hn > HIGH_N ? HIGH_N : hn;
+  if (useN < 8) return false;
+  const int start = hn - useN;
+  for (int i = 0; i < useN; i++) use[i] = high[start + i];
+  if (!robustDistance(use, useN, value, span)) return false;
+  if (*span > (calibrate ? 1.5f : 2.5f)) return false;
+  return true;
+}
+
+static bool captureLevel(float* measured, char* err, size_t errN) {
+  float first = 0, second = 0, span = 0;
+  if (!blockingBatch(&first, &span, true)) {
+    snprintf(err, errN, "No steady echo from the water. Check the sensor, then try again");
+    return false;
+  }
+  delay(80);
+  if (!blockingBatch(&second, &span, true)) {
+    snprintf(err, errN, "Sensor is jumping. Keep the water still and try again");
+    return false;
+  }
+  if (fabsf(first - second) > 1.0f) {
+    snprintf(err, errN, "Reading moved during calibration. Try again");
+    return false;
+  }
+  *measured = (first + second) * 0.5f;
+  return true;
+}
+
+static void acceptSample(float sample, float span, uint32_t now) {
+  spreadCm = span;
   float ringMed = 0;
   float ringSpread = 0;
   bool snapped = false;
@@ -665,6 +757,15 @@ static void pushDistance(uint32_t now) {
     tightSince = 0;
     snapped = true;
   }
+  if (!isnan(smoothCm) && !snapped && smoothCm - sample > 0.35f) {
+    if (!isnan(riseAnchor) && fabsf(sample - riseAnchor) <= 0.5f) riseRun++;
+    else riseRun = 1;
+    riseAnchor = sample;
+    if (riseRun < 4) return;
+  } else {
+    riseRun = 0;
+    riseAnchor = NAN;
+  }
   distRing[distI] = sample;
   distI = (distI + 1) % DIST_RING;
   if (distN < DIST_RING) distN++;
@@ -672,16 +773,52 @@ static void pushDistance(uint32_t now) {
   outAnchor = NAN;
   lastAccept = now;
   if (snapped || isnan(smoothCm)) smoothCm = sample;
-  else smoothCm += 0.28f * (sample - smoothCm);
+  else {
+    const float alpha = (sample > smoothCm) ? 0.45f : 0.16f;
+    smoothCm += alpha * (sample - smoothCm);
+  }
   if (!ringStats(&ringMed, &ringSpread)) return;
-  spreadCm = ringSpread;
-  if (distN >= 5 && spreadCm <= 3.0f) {
+  if (distN >= 5 && ringSpread <= 3.0f) {
     if (!tightSince) tightSince = now;
     if (now - tightSince >= 1500) readingStable = true;
   } else {
     tightSince = 0;
     readingStable = false;
   }
+}
+
+static void serviceRange(uint32_t now) {
+  static float valid[COLLECT_MAX];
+  static int validN = 0;
+  static int tries = 0;
+  static uint32_t lastPingAt = 0;
+  if (lastPingAt && (uint32_t)(now - lastPingAt) < PING_GAP_MS) return;
+  lastPingAt = now;
+  const float d = pingCm();
+  tries++;
+  if (echoOk(d, false) && validN < COLLECT_MAX) valid[validN++] = d;
+  float high[COLLECT_MAX];
+  bool split = false;
+  const int hn = higherSide(valid, validN, high, COLLECT_MAX, &split);
+  if (hn < HIGH_N && tries < COLLECT_MAX) return;
+  float use[HIGH_N];
+  const int useN = hn > HIGH_N ? HIGH_N : hn;
+  const int start = hn - useN;
+  for (int i = 0; i < useN; i++) use[i] = high[start + i];
+  validN = 0;
+  tries = 0;
+  float sample = 0, span = 0;
+  if (useN < 8 || !robustDistance(use, useN, &sample, &span) || span > 2.5f) {
+    if (lastAccept && now - lastAccept > 8000) {
+      readingStable = false;
+      tightSince = 0;
+    }
+    return;
+  }
+  // A batch that is only the nearer echo is the false reflection seen in the
+  // 5 minute sample, about 6 cm closer than the real surface. Ignore it.
+  if (!split && !isnan(smoothCm) && smoothCm - sample > 3.0f) return;
+  acceptSample(sample, span, now);
 }
 
 static bool levelIsWet(uint32_t now) {
@@ -724,6 +861,14 @@ void setup() {
   digitalWrite(PIN_TRIG, LOW);
   pinMode(PIN_LEVEL, INPUT_PULLDOWN);
   loadCfg(cfg);
+  loadTrim();
+  if (fabsf(trimCm) > 0.05f && cfg.emptyCm > cfg.fullCm + 2.0f) {
+    cfg.emptyCm += trimCm;
+    cfg.fullCm += trimCm;
+    trimCm = 0;
+    saveCfg(cfg);
+    saveTrim();
+  }
   const bool oldDefault = fabsf(cfg.emptyCm - 150.0f) < 0.2f && fabsf(cfg.fullCm - 15.0f) < 0.2f;
   const bool wrongInch = cfg.emptyCm >= 300.0f && cfg.emptyCm <= 400.0f;
   if (oldDefault || wrongInch) {
@@ -739,7 +884,6 @@ void setup() {
 }
 
 void loop() {
-  static uint32_t lastSample = 0;
   static uint32_t lastSend = 0;
   const uint32_t now = millis();
   if (pollBootReset(cfg) == 1) LOGLN("BOOT 5s: settings cleared, release to restart");
@@ -755,10 +899,7 @@ void loop() {
     lastTemp = now;
     sampleBoardTemp();
   }
-  if (now - lastSample >= 900) {
-    lastSample = now;
-    pushDistance(now);
-  }
+  serviceRange(now);
   if (cfg.mode != MODE_NONE && (lastSend == 0 || now - lastSend >= SEND_MS)) {
     lastSend = now;
     sendStatus(smoothCm, reportedPercent(), reportedOk());

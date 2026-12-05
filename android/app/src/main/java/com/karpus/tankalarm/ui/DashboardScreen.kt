@@ -166,12 +166,31 @@ fun DashboardScreen(api: DeviceApi = remember { DeviceApi() }) {
                         colors = CardDefaults.cardColors(containerColor = Color(0xFF0C1C27)),
                     ) {
                         Column(Modifier.padding(bottom = 16.dp), horizontalAlignment = Alignment.CenterHorizontally) {
-                            TankGraphic(percent = tank.status?.percent?.toFloat(), sensorOn = tank.status?.level == 1)
+                            TankGraphic(
+                                percent = tank.status?.percent?.toFloat(),
+                                sensorOn = tank.status?.level == 1,
+                                distanceCm = tank.status?.cm?.toFloat(),
+                                emptyCm = tank.status?.emptyCm?.toFloat(),
+                                fullCm = tank.status?.fullCm?.toFloat(),
+                            )
                             Text(
                                 tank.status?.percent?.let { "${it.toInt()}%" } ?: "--",
                                 style = MaterialTheme.typography.displaySmall,
                                 color = Color.White,
                                 fontWeight = FontWeight.Bold,
+                            )
+                            val totalPct = tank.status?.let { status ->
+                                val empty = status.emptyCm
+                                val distance = status.cm
+                                if (empty != null && distance != null && empty > 0) {
+                                    ((empty - distance) / empty * 100.0).coerceIn(0.0, 100.0)
+                                } else {
+                                    null
+                                }
+                            }
+                            Text(
+                                totalPct?.let { "total ${it.toInt()}%" } ?: "total --",
+                                color = Color(0xFFB0BEC5),
                             )
                         }
                     }
@@ -231,8 +250,11 @@ fun DashboardScreen(api: DeviceApi = remember { DeviceApi() }) {
                     }
                 }
                 if (!bothLive && hunt.isNotBlank()) Text(hunt, color = Color(0xFF37515C))
-                OutlinedTextField(tankUrl, { tankUrl = it }, label = { Text("Tank address") }, modifier = Modifier.fillMaxWidth(), singleLine = true)
-                OutlinedTextField(alarmUrl, { alarmUrl = it }, label = { Text("Alarm address") }, modifier = Modifier.fillMaxWidth(), singleLine = true)
+                if (side == Side.Tank) {
+                    OutlinedTextField(tankUrl, { tankUrl = it }, label = { Text("Tank address") }, modifier = Modifier.fillMaxWidth(), singleLine = true)
+                } else {
+                    OutlinedTextField(alarmUrl, { alarmUrl = it }, label = { Text("Alarm address") }, modifier = Modifier.fillMaxWidth(), singleLine = true)
+                }
             }
             Page.Readings -> ReadingsPage(side == Side.Tank, readout.status, readout.error)
             Page.Settings -> SettingsPage(api, side == Side.Tank, if (side == Side.Tank) tankUrl else alarmUrl)

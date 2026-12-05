@@ -52,6 +52,8 @@ class DeviceApi {
             relay = whole("relay"),
             relayHigh = whole("rlyh"),
             relayOut = whole("out"),
+            emptyCm = num("empty")?.takeUnless { it <= 0 },
+            fullCm = num("full")?.takeUnless { it <= 0 },
         )
     }
 
