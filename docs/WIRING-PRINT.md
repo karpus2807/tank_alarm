@@ -100,7 +100,7 @@ JSN Echo/TX ──── 2.2 kΩ ────┬──── GPIO7
 | Echo/TX | 2.2 kΩ series | GPIO7 |
 | GPIO7 | 3.3 kΩ | GND |
 
-Probe: mount on **tank top lid**, facing the water. Empty is about 140 cm. Full is about 25 cm. Calibrate on the tank page.
+Probe: mount on **tank top lid**, facing the water. Tank is 100 cm deep. Empty is 90 cm (outlet 10 cm off the bottom). Full is 20 cm (level sensor 20 cm under the lid).
 
 ### 2.4 Level sensor
 
@@ -266,7 +266,7 @@ On the tank page, not in `config.h`:
 
 | Field | Meaning |
 |-------|---------|
-| Empty cm | Distance with the tank empty. About 140 |
+| Empty cm | Distance with the tank empty. 90 for this tank |
 | Full cm | Distance with the tank full. About 25, outside the blind zone |
 | Current water % | How full it looks right now |
 

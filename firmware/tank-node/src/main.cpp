@@ -12,7 +12,7 @@
 #include "ble_name.h"
 
 // Firmware version, shown in /api/status ("fw") and printed at boot.
-#define FW_VERSION "tank-2026.12.05-fix1"
+#define FW_VERSION "tank-2026.12.05-fix2"
 
 // Raw ping debug lines (every ping). Off by default. Turn on at runtime with
 // the console command "DEBUG 1" (USB or UART0) and off with "DEBUG 0".
@@ -73,8 +73,14 @@ static const int NEAR_N = 4;
 static float nearVals[NEAR_N];
 static uint8_t nearRun = 0;
 // No accepted sample for FAULT_MS means the reading is invalid, not "last value".
-static const uint32_t FAULT_MS = 30000;
+static const uint32_t FAULT_MS = 45000;  // 3 empty 15 s batches
 static bool sensorFault = false;
+// Per-batch echo counters, for the log and /api/status (near_pct, valid_pct).
+static uint16_t batchTries = 0;
+static uint16_t batchNear = 0;
+static uint16_t batchValid = 0;
+static uint8_t lastNearPct = 0;
+static uint8_t lastValidPct = 0;
 static bool levelWet = false;
 static float boardC = NAN;
 
@@ -281,6 +287,10 @@ static String statusJson() {
   s += ",\"fault\":";
   s += sensorFault ? "1" : "0";
   s += ",\"fw\":\"" FW_VERSION "\"";
+  s += ",\"near_pct\":";
+  s += String((unsigned)lastNearPct);
+  s += ",\"valid_pct\":";
+  s += String((unsigned)lastValidPct);
   s += ",\"lvl\":";
   s += levelWet ? "1" : "0";
   s += ",\"link\":";
@@ -646,9 +656,30 @@ static float echoUsToCm(unsigned long us) {
   return (float)us / 58.2f;
 }
 
+// Near-echo plausibility gate.
+// The JSN-SR04T has one transducer and its blind zone is about 25 cm (datasheet).
+// On this tank it reports a tight false echo at 20.0-23.8 cm (mean 22.5) on 88-98%
+// of pings, while the water is lower. The level sensor sits at the full mark
+// (about 20 cm under the lid), so while it reads DRY the water cannot be that
+// close. Echoes nearer than max(full + 5 cm, 25 cm) are then rejected. 25 cm sits
+// above the whole false cluster (max 23.8 cm seen) and matches the datasheet blind
+// zone. This only READS levelWet; the level sensor code is unchanged.
+static const float NEAR_GATE_MARGIN_CM = 5.0f;
+static const float BLIND_ZONE_CM = 25.0f;
+static float nearGateCm() {
+  float g = cfg.fullCm + NEAR_GATE_MARGIN_CM;
+  if (g < BLIND_ZONE_CM) g = BLIND_ZONE_CM;
+  return g;
+}
+
+static bool echoNear(float d) {
+  return !isnan(d) && !levelWet && d < nearGateCm();
+}
+
 // Closer than 20 cm is treated as the probe ringing, not water.
 static bool echoOk(float d, bool calibrate) {
   if (!(d >= 20.0f && d <= 450.0f)) return false;
+  if (echoNear(d)) return false;
   if (calibrate || !(cfg.emptyCm > cfg.fullCm + 2.0f)) return true;
   float hi = cfg.emptyCm + 40.0f;
   if (hi > 450.0f) hi = 450.0f;
@@ -676,11 +707,22 @@ static float pingCm() {
 }
 
 static const int HIGH_N = 21;
-static const int COLLECT_MAX = 60;
-// 80 ms between ping starts (was 60). The JSN-SR04T needs at least about 60 ms,
-// and a closed tank rings for a while, so the extra margin keeps the tail of one
-// echo out of the next ping. Cost: a 21-ping batch takes about 1.7 s, not 1.3 s.
-static const uint32_t PING_GAP_MS = 80;
+static const int COLLECT_MAX = 60;  // valid-echo buffer size
+// With the near gate most pings can be rejected, so a batch may take up to
+// MAX_TRIES pings (about 12 s at 80 ms) and needs only MIN_BATCH agreeing echoes.
+static const int MAX_TRIES = 75;   // 75 x 200 ms = 15 s per batch at most
+static const int CAL_TRIES = 40;   // calibration blocks the loop: 2 x 8 s at most
+static const int MIN_BATCH = 5;
+// 200 ms between ping starts (was 60, then 80). The datasheet asks for 60 ms or
+// more "to prevent the influence of the transmitted signal on the echo signal".
+// Live data at 80 ms: 88-98% of pings read 20.0-23.8 cm (the end of the module's
+// blind window), and every reading outside that cluster (26-39 cm and <20 cm)
+// came on the same phase of the loop's 2 s cycle, i.e. on the ping that follows
+// the board-temperature read, which is a slightly longer gap. That fits a closed
+// tank still ringing from the previous ping when the receiver opens. 200 ms gives
+// the sound far more time to die away. Cost: a full 21-echo batch takes about
+// 4.2 s instead of 1.7 s. This is a hypothesis to confirm with near_pct after flashing.
+static const uint32_t PING_GAP_MS = 200;
 
 // The nearer echo is a second reflection. Keep the farther cluster.
 static int higherSide(const float* in, int n, float* out, int cap, bool* splitOut) {
@@ -714,7 +756,7 @@ static int higherSide(const float* in, int n, float* out, int cap, bool* splitOu
 
 // Median, reject readings far from it, then average what remains.
 static bool robustDistance(const float* in, int n, float* value, float* span) {
-  if (n < 8 || n > HIGH_N) return false;
+  if (n < MIN_BATCH || n > HIGH_N) return false;
   float work[HIGH_N];
   for (int i = 0; i < n; i++) work[i] = in[i];
   sortFloats(work, n);
@@ -745,15 +787,15 @@ static bool blockingBatch(float* value, float* span, bool calibrate) {
   float valid[COLLECT_MAX];
   float high[COLLECT_MAX];
   int n = 0;
-  for (int i = 0; i < COLLECT_MAX && higherSide(valid, n, high, COLLECT_MAX, nullptr) < HIGH_N; i++) {
+  for (int i = 0; i < CAL_TRIES && higherSide(valid, n, high, COLLECT_MAX, nullptr) < HIGH_N; i++) {
     const float d = pingCm();
     if (echoOk(d, calibrate) && n < COLLECT_MAX) valid[n++] = d;
-    if (i + 1 < COLLECT_MAX) delay(PING_GAP_MS);
+    if (i + 1 < CAL_TRIES) delay(PING_GAP_MS);
   }
   float use[HIGH_N];
   const int hn = higherSide(valid, n, high, COLLECT_MAX, nullptr);
   const int useN = hn > HIGH_N ? HIGH_N : hn;
-  if (useN < 8) return false;
+  if (useN < 8) return false;  // calibration still wants 8+ echoes
   const int start = hn - useN;
   for (int i = 0; i < useN; i++) use[i] = high[start + i];
   if (!robustDistance(use, useN, value, span)) return false;
@@ -835,20 +877,28 @@ static void serviceRange(uint32_t now) {
   lastPingAt = now;
   const float d = pingCm();
   tries++;
-  if (echoOk(d, false) && validN < COLLECT_MAX) valid[validN++] = d;
+  batchTries++;
+  if (echoNear(d)) batchNear++;
+  if (echoOk(d, false) && validN < COLLECT_MAX) {
+    valid[validN++] = d;
+    batchValid++;
+  }
   float high[COLLECT_MAX];
   bool split = false;
   const int hn = higherSide(valid, validN, high, COLLECT_MAX, &split);
-  if (hn < HIGH_N && tries < COLLECT_MAX) return;
+  if (hn < HIGH_N && tries < MAX_TRIES) return;
   float use[HIGH_N];
   const int useN = hn > HIGH_N ? HIGH_N : hn;
   const int start = hn - useN;
   for (int i = 0; i < useN; i++) use[i] = high[start + i];
   validN = 0;
   tries = 0;
+  lastNearPct = batchTries ? (uint8_t)((100u * batchNear) / batchTries) : 0;
+  lastValidPct = batchTries ? (uint8_t)((100u * batchValid) / batchTries) : 0;
+  batchTries = batchNear = batchValid = 0;
   float sample = 0, span = 0;
-  if (useN < 8 || !robustDistance(use, useN, &sample, &span) || span > 2.5f) {
-    if (lastAccept && now - lastAccept > 8000) {
+  if (useN < MIN_BATCH || !robustDistance(use, useN, &sample, &span) || span > 2.5f) {
+    if (lastAccept && now - lastAccept > 35000) {
       readingStable = false;
       tightSince = 0;
     }
@@ -921,7 +971,7 @@ static void serviceFault(uint32_t now) {
     riseRun = 0;
     riseAnchor = NAN;
     nearRun = 0;
-    LOGLN("FAULT: no valid echo for 30 s, reading invalid");
+    LOGLN("FAULT: no valid echo for 45 s, reading invalid");
   } else if (!bad && sensorFault) {
     sensorFault = false;
     LOGLN("FAULT cleared");
@@ -933,9 +983,9 @@ static void logRangeStatus(uint32_t now) {
   static uint32_t last = 0;
   if (now - last < 5000) return;
   last = now;
-  LOG("RANGE sm=%.1f raw=%.1f spread=%.1f stable=%d fault=%d lvl=%d fw=%s\n", isnan(smoothCm) ? -1.0f : smoothCm,
-      isnan(rawCm) ? -1.0f : rawCm, spreadCm, readingStable ? 1 : 0, sensorFault ? 1 : 0, levelWet ? 1 : 0,
-      FW_VERSION);
+  LOG("RANGE sm=%.1f raw=%.1f spread=%.1f stable=%d fault=%d lvl=%d near%%=%u valid%%=%u gate=%.1f fw=%s\n",
+      isnan(smoothCm) ? -1.0f : smoothCm, isnan(rawCm) ? -1.0f : rawCm, spreadCm, readingStable ? 1 : 0,
+      sensorFault ? 1 : 0, levelWet ? 1 : 0, (unsigned)lastNearPct, (unsigned)lastValidPct, nearGateCm(), FW_VERSION);
 }
 
 static bool levelIsWet(uint32_t now) {
@@ -988,6 +1038,40 @@ static void pollConsole() {
   pollPort(Serial, usbLine, usbLen, false);
 }
 
+// Real tank (Ajay, 2026-12-05): 100 cm deep, sensor on the lid. Water never goes
+// under the outlet 10 cm off the bottom (EMPTY = 90 cm from the sensor) and never
+// over the level sensor 20 cm under the lid (FULL = 20 cm). One time only, replace
+// stored values that are known to be wrong (the 80/20.5 set on the page, the old
+// 140/25 and 150/15 defaults, or an inch mix-up). Anything else Ajay typed is kept.
+// Calibration on the web page keeps working after this.
+static const uint8_t GEO_VER = 2;
+static void migrateGeometry() {
+  Preferences prefs;
+  uint8_t geo = 0;
+  if (prefs.begin("cfg", true)) {
+    geo = prefs.getUChar("geo", 0);
+    prefs.end();
+  }
+  if (geo >= GEO_VER) return;
+  auto near2 = [](float a, float b) { return fabsf(a - b) < 0.2f; };
+  const bool known = (near2(cfg.emptyCm, 80.0f) && near2(cfg.fullCm, 20.5f)) ||
+                     (near2(cfg.emptyCm, 140.0f) && near2(cfg.fullCm, 25.0f)) ||
+                     (near2(cfg.emptyCm, 150.0f) && near2(cfg.fullCm, 15.0f)) ||
+                     (cfg.emptyCm >= 300.0f && cfg.emptyCm <= 400.0f);
+  if (known && !(near2(cfg.emptyCm, 90.0f) && near2(cfg.fullCm, 20.0f))) {
+    LOG("tank geometry: %.1f/%.1f -> 90.0/20.0 cm\n", cfg.emptyCm, cfg.fullCm);
+    cfg.emptyCm = 90.0f;
+    cfg.fullCm = 20.0f;
+    saveCfg(cfg);
+  } else {
+    LOG("tank geometry kept: empty %.1f full %.1f cm\n", cfg.emptyCm, cfg.fullCm);
+  }
+  if (prefs.begin("cfg", false)) {
+    prefs.putUChar("geo", GEO_VER);
+    prefs.end();
+  }
+}
+
 void setup() {
   Serial0.begin(115200);
   Serial.begin(115200);
@@ -1008,14 +1092,7 @@ void setup() {
     saveCfg(cfg);
     saveTrim();
   }
-  const bool oldDefault = fabsf(cfg.emptyCm - 150.0f) < 0.2f && fabsf(cfg.fullCm - 15.0f) < 0.2f;
-  const bool wrongInch = cfg.emptyCm >= 300.0f && cfg.emptyCm <= 400.0f;
-  if (oldDefault || wrongInch) {
-    cfg.emptyCm = 140.0f;
-    cfg.fullCm = 25.0f;
-    saveCfg(cfg);
-    LOGLN("tank height set to 140 cm");
-  }
+  migrateGeometry();
   startRadio();
   startHttp();
   chosenIps();

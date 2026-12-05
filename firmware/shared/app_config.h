@@ -59,8 +59,10 @@ inline void cfgDefaults(Cfg& c) {
   memset(&c, 0, sizeof(c));
   c.ver = CFG_VER;
   c.mode = MODE_NONE;
-  c.emptyCm = 140.0f;
-  c.fullCm = 25.0f;
+  // Tank: 100 cm deep, sensor on the lid. Empty 90 cm (outlet 10 cm off the
+  // bottom), full 20 cm (level sensor). 20 cm maps to 100%, 90 cm to 0%.
+  c.emptyCm = 90.0f;
+  c.fullCm = 20.0f;
   c.lowPct = 10;
   c.midPct = 80;
   c.highPct = 90;

@@ -46,6 +46,9 @@ JSON routes send `Access-Control-Allow-Origin: *`. A bad form POST returns the H
 | `spread` | Spread of recent readings, centimetres |
 | `share` | Always `0`. The hotspot is for setup and does not share internet |
 | `lvl` | Level sensor. `1` means full: `pct` is 100 and the alarm sounds continuously until touch mute. `0` leaves `pct` to the ultrasonic reading |
+| `fault` | `1` when no valid echo was accepted for 45 s. `cm` and `pct` are then `-1`. Optional, fix1 and later |
+| `fw` | Firmware version, for example `tank-2026.12.05-fix2`. Optional |
+| `near_pct`, `valid_pct` | Percent of pings in the last batch rejected as too near (under 25 cm while the level sensor is dry) and accepted as valid. Optional, fix2 and later |
 | `link` | `1` when an alarm packet arrived in the last 20 seconds |
 
 ### `GET /`
@@ -87,8 +90,8 @@ Sensor is on top of the tank, so a higher water level is a shorter distance.
 
 | Field | Meaning |
 |---|---|
-| `cempty` | Empty distance, centimetres. About 140 for this tank |
-| `cfull` | Full distance, centimetres. Often 25, and not inside the 25 cm blind zone |
+| `cempty` | Empty distance, centimetres. 90 for this tank (100 cm deep, outlet 10 cm off the bottom) |
+| `cfull` | Full distance, centimetres. 20 for this tank (level sensor). This is at the edge of the about 25 cm blind zone, so the level sensor is the real full guard |
 | `cnow` | How full the tank looks right now, 0 to 100 |
 
 The board measures for a few seconds. It saves only when the readings stay within 1.5 cm, and only when that distance is within 25 cm of the distance implied by `cnow`. Success returns the page and does not reboot. A jumping sensor returns 400.

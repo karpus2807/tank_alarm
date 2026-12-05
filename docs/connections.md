@@ -78,7 +78,7 @@ JSN Echo/TX ──┬── 2.2kΩ ──► GPIO7
 
 **UART mode (RX/TX) abhi mat use karo.** Current firmware Trig + `pulseIn(Echo)` pe hai.
 
-Probe mounting: tank **top lid**, water surface facing. Empty distance is about **140 cm** and full distance is about **25 cm**. Set both on the tank page, then calibrate with the current fill percent. Do not reflash to change them.
+Probe mounting: tank **top lid**, water surface facing. The tank is **100 cm** deep. Empty distance is **90 cm** (outlet 10 cm off the bottom) and full distance is **20 cm** (level sensor 20 cm under the lid). Firmware fix2 uses these by default. Do not reflash to change them.
 
 ### Level sensor (separate from percent)
 
