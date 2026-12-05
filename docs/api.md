@@ -51,6 +51,7 @@ JSON routes send `Access-Control-Allow-Origin: *`. A bad form POST returns the H
 | `near_pct`, `valid_pct` | Percent of pings in the last batch rejected as too near (under 25 cm while the level sensor is dry) and accepted as valid. Optional, fix2 and later |
 | `link` | `1` when an alarm packet arrived in the last 20 seconds |
 | `heap`, `heap_max` | Free heap and largest free block, bytes. Optional, fix5 and later |
+| `min_free`, `up_s`, `slot`, `app`, `selftest`, `selftest_fail` | Lowest free heap since boot; uptime s; running app slot (`app0`/`app1`); `pending` until a new OTA image passed its health check, then `valid`; HTTP self-test passes / failures in a row. Optional, fix6 and later |
 | `fix5-safe` note | `/api/diag`, `/api/sweep` and `/api/sweep.csv` exist only in the fix3/fix4 test builds (commit 70f3ef7); fix5-safe does not have them |
 | `diag` | Only in the fix3 RMT diagnostic mode. Last ping: `{"mode":"rmt","n":12,"age_ms":800,"us":1298,"cm":22.3,"pulses":1,"rise_us":512}`. `mode` is `pulsein` if the RMT driver failed to start. Optional, fix3 and later |
 
@@ -97,7 +98,21 @@ Read-only, fix3 and later. Last 24 diagnostic pings, newest first. One trigger (
 
 ### `GET /`
 
-HTML setup page.
+HTML setup page. Since fix6 it is streamed in 1 KB chunks.
+
+### `GET /recovery` (also `GET /update`)
+
+fix6 and later. Tiny static page (from flash, no heap): firmware upload to `POST /update` and a reboot button. Use it when the full page is slow.
+
+### `POST /reboot`
+
+fix6 and later. Restarts the tank node. No setting changes. Reply `rebooting`.
+
+### OTA safety (fix6 and later)
+
+- A new image written by `POST /update` boots as *pending*. It is confirmed after 60 s with the network up, HTTP answering (self-test GET / over 127.0.0.1 every 10 s, or `/api/status` polled) and heap free >= 40 KB with a 20 KB block. Not confirmed within 5 min, or it crashes/reboots before that: the bootloader goes back to the previous image. An upload started through a pending image confirms it.
+- Low heap (block < 12 KB or free < 24 KB) for 2 min: clean reboot. loop() stuck 60 s, or 5 failed HTTP self-tests in a row (after one passed): restart.
+- During an upload sensor work and Bluetooth updates pause; if the largest heap block is under 24 KB, Bluetooth memory is released first.
 
 ### `GET /api/wifi`
 

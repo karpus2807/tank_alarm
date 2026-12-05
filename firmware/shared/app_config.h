@@ -387,10 +387,11 @@ inline String patRow(const char* title, const char* prefix, uint8_t pct, const c
   return s;
 }
 
-inline String portalPage(bool tank, const Cfg& c, const char* hotspotIp, const char* modeIp, const char* err,
-                          int buzzMode = 0, int relayMode = 0, int relayHigh = 1) {
-  String s;
-  s.reserve(9800);
+// The page is written to any sink with operator+= (String, or a chunked HTTP
+// writer). portalPageTo() streams it; portalPage() keeps the old String API.
+template <class Out>
+inline void portalPageTo(Out& s, bool tank, const Cfg& c, const char* hotspotIp, const char* modeIp, const char* err,
+                         int buzzMode = 0, int relayMode = 0, int relayHigh = 1) {
   s += "<!doctype html><html><head><meta name=viewport content='width=device-width,initial-scale=1'>";
   s += "<title>";
   s += tank ? "Tank" : "Alarm";
@@ -502,5 +503,12 @@ inline String portalPage(bool tank, const Cfg& c, const char* hotspotIp, const c
   s += "j.networks.forEach(n=>{let b=document.createElement('button');b.type='button';b.textContent=n.ssid+'  '+n.rssi+' dBm';";
   s += "b.onclick=function(){document.querySelector('input[name=ssid]').value=n.ssid;var box=document.querySelector('input[name=tankap]');if(box)box.checked=(n.ssid==='tank');};el.appendChild(b);el.appendChild(document.createTextNode(' '));});return;}catch(e){}}el.textContent='Scan failed';}</script>";
   s += "</body></html>";
+}
+
+inline String portalPage(bool tank, const Cfg& c, const char* hotspotIp, const char* modeIp, const char* err,
+                          int buzzMode = 0, int relayMode = 0, int relayHigh = 1) {
+  String s;
+  s.reserve(9800);
+  portalPageTo(s, tank, c, hotspotIp, modeIp, err, buzzMode, relayMode, relayHigh);
   return s;
 }

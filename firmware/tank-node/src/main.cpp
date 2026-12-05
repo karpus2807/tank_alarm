@@ -7,15 +7,17 @@
 #include <ETH.h>
 #include <BLEDevice.h>
 #include <Preferences.h>
+#include <esp_ota_ops.h>
 #include "config.h"
 #include "app_config.h"
 #include "ble_name.h"
 
 // Firmware version, shown in /api/status ("fw") and printed at boot.
-// fix5-safe = the fix2 ranging code (pulseIn batches, 90/20, near gate 25 cm) again.
-// The fix3/fix4 RMT diagnostic and gap sweep are NOT built in (see git history,
-// commit 70f3ef7). fix4's 2000-record ring left too little heap for the web page.
-#define FW_VERSION "tank-2026.12.05-fix5-safe"
+// fix6-robust = fix5-safe ranging (the fix2 code: pulseIn batches, 90/20, near gate
+// 25 cm) plus OTA safety: rollback after a failed health check, streamed web page,
+// /recovery page, POST /reboot, low-heap and loop/HTTP watchdogs.
+// The fix3/fix4 RMT diagnostic and gap sweep are NOT built in (git commit 70f3ef7).
+#define FW_VERSION "tank-2026.12.05-fix6-robust"
 
 // Raw ping debug lines (every ping). Off by default. Turn on at runtime with
 // the console command "DEBUG 1" (USB or UART0) and off with "DEBUG 0".
@@ -266,6 +268,43 @@ static bool reportedOk() {
   return readingStable && !isnan(smoothCm);
 }
 
+// ---- fix6 robustness: OTA headroom, health check + rollback, watchdogs ----
+// The bootloader (CONFIG_BOOTLOADER_APP_ROLLBACK_ENABLE=y in the core's sdkconfig)
+// boots a freshly OTA-written image as PENDING_VERIFY. The Arduino core would mark
+// it valid at once; verifyRollbackLater() = true stops that, and serviceHealth()
+// marks it valid only after HEALTH_OK_MS of: network up, HTTP answering, heap OK.
+// Not healthy within HEALTH_DEADLINE_MS, or a reboot/crash before that: the
+// bootloader goes back to the previous image.
+static const uint32_t HEALTH_OK_MS = 60000;
+static const uint32_t HEALTH_DEADLINE_MS = 300000;
+static const uint32_t HEALTH_FREE_MIN = 40000;   // bytes free heap
+static const uint32_t HEALTH_BLOCK_MIN = 20000;  // bytes largest free block
+// Low-heap watchdog: largest block or free heap under these for LOWHEAP_MS = clean reboot.
+static const uint32_t LOWHEAP_BLOCK = 12000;
+static const uint32_t LOWHEAP_FREE = 24000;
+static const uint32_t LOWHEAP_MS = 120000;
+// loop() not running for this long (outside an OTA upload) = restart.
+static const uint32_t LOOP_STALL_MS = 60000;
+// HTTP self-test (GET / over 127.0.0.1): restart after this many failures in a row,
+// once it has worked at least once since boot. 60 s apart (10 s while pending).
+static const uint8_t SELFTEST_FAIL_REBOOT = 5;
+// OTA start with less than this largest block: release Bluetooth memory first.
+static const uint32_t OTA_BLE_RELEASE_BLOCK = 24000;
+
+static volatile bool otaActive = false;
+static volatile uint32_t loopBeat = 0;
+static volatile uint32_t selfOkAt = 0;
+static volatile uint32_t selfOkCount = 0;
+static volatile uint8_t selfFails = 0;
+static volatile uint32_t selfLastBytes = 0;
+static volatile uint32_t selfLastMs = 0;
+static volatile uint32_t httpOkAt = 0;   // last /api/status answered (browser polls it)
+static bool pendingVerify = false;
+static bool appValidated = false;
+static bool bleReleased = false;
+static uint32_t healthySince = 0;
+static const char* bootSlot = "?";
+
 static String statusJson() {
   chosenIps();
   const float cm = smoothCm;
@@ -292,6 +331,14 @@ static String statusJson() {
   s += ",\"fw\":\"" FW_VERSION "\"";
   s += ",\"heap\":" + String((unsigned long)ESP.getFreeHeap());  // optional, fix5: free / largest block, bytes
   s += ",\"heap_max\":" + String((unsigned long)ESP.getMaxAllocHeap());
+  s += ",\"min_free\":" + String((unsigned long)ESP.getMinFreeHeap());  // optional, fix6
+  s += ",\"up_s\":" + String((unsigned long)(millis() / 1000));
+  s += ",\"slot\":\"";
+  s += bootSlot;
+  s += "\",\"app\":\"";
+  s += pendingVerify ? "pending" : "valid";
+  s += "\",\"selftest\":" + String((unsigned long)selfOkCount);
+  s += ",\"selftest_fail\":" + String((unsigned)selfFails);
   s += ",\"near_pct\":";
   s += String((unsigned)lastNearPct);
   s += ",\"valid_pct\":";
@@ -413,6 +460,209 @@ static bool runCalibrate(Field* fields, int n, char* msg, size_t msgN) {
   return calibrateFrom(atof(e), atof(f), atof(p), msg, msgN);
 }
 
+// ---- fix6: rollback hooks, health, watchdogs, light pages ----
+// Tell the Arduino core not to mark a PENDING_VERIFY image valid at start-up.
+extern "C" bool verifyRollbackLater() { return true; }
+
+static void readAppState() {
+  const esp_partition_t* run = esp_ota_get_running_partition();
+  if (run) bootSlot = run->label;
+  esp_ota_img_states_t st;
+  if (run && esp_ota_get_state_partition(run, &st) == ESP_OK && st == ESP_OTA_IMG_PENDING_VERIFY) {
+    pendingVerify = true;
+    LOG("app %s: new image, PENDING_VERIFY (needs %lu s healthy, else rollback)\n", bootSlot,
+        (unsigned long)(HEALTH_OK_MS / 1000));
+  } else {
+    LOG("app %s: already valid (USB flash or confirmed OTA)\n", bootSlot);
+  }
+}
+
+static bool netUp() {
+  if (cfg.mode == MODE_LAN) return ethIp[0] != 0;
+  if (cfg.mode == MODE_WIFI) return WiFi.status() == WL_CONNECTED;
+  return true;  // hotspot / setup mode
+}
+
+static bool healthNow(uint32_t now) {
+  const bool httpOk = (selfOkAt && now - selfOkAt < 30000) || (httpOkAt && now - httpOkAt < 30000);
+  return netUp() && httpOk && ESP.getFreeHeap() >= HEALTH_FREE_MIN && ESP.getMaxAllocHeap() >= HEALTH_BLOCK_MIN;
+}
+
+static void markAppValid(const char* why) {
+  if (!pendingVerify) return;
+  if (esp_ota_mark_app_valid_cancel_rollback() == ESP_OK) {
+    pendingVerify = false;
+    appValidated = true;
+    LOG("app %s marked valid (%s)\n", bootSlot, why);
+  }
+}
+
+// Called every loop(): health check for a pending image + low-heap watchdog.
+static void serviceHealth(uint32_t now) {
+  static uint32_t last = 0;
+  static uint32_t lowSince = 0;
+  loopBeat = now;
+  if (now - last < 1000) return;
+  last = now;
+  if (otaActive) return;
+  if (pendingVerify) {
+    if (healthNow(now)) {
+      if (!healthySince) healthySince = now;
+      if (now - healthySince >= HEALTH_OK_MS) markAppValid("healthy 60 s");
+    } else {
+      healthySince = 0;
+    }
+    if (pendingVerify && now >= HEALTH_DEADLINE_MS) {
+      LOG("app %s not healthy in %lu s: rollback to the previous image\n", bootSlot,
+          (unsigned long)(HEALTH_DEADLINE_MS / 1000));
+      delay(100);
+      esp_ota_mark_app_invalid_rollback_and_reboot();
+    }
+  }
+  const uint32_t freeH = ESP.getFreeHeap();
+  const uint32_t block = ESP.getMaxAllocHeap();
+  if (block < LOWHEAP_BLOCK || freeH < LOWHEAP_FREE) {
+    if (!lowSince) {
+      lowSince = now;
+      LOG("low heap: free %lu block %lu\n", (unsigned long)freeH, (unsigned long)block);
+    }
+    if (now - lowSince >= LOWHEAP_MS && !rebootAt) {
+      LOG("low heap for %lu s: reboot\n", (unsigned long)(LOWHEAP_MS / 1000));
+      armReboot();
+    }
+  } else {
+    lowSince = 0;
+  }
+}
+
+// One GET / over loopback, HTTP/1.0 so the server streams and closes.
+static bool httpSelfTest() {
+  WiFiClient c;
+  const uint32_t t0 = millis();
+  if (!c.connect(IPAddress(127, 0, 0, 1), HTTP_PORT, 3000)) return false;
+  c.print("GET / HTTP/1.0\r\nHost: self\r\nUser-Agent: selftest\r\n\r\n");
+  char head[13] = {0};
+  uint8_t hn = 0;
+  uint32_t bytes = 0;
+  uint8_t buf[256];
+  while (millis() - t0 < 10000) {
+    const int a = c.available();
+    if (a > 0) {
+      const int r = c.read(buf, a > (int)sizeof(buf) ? sizeof(buf) : a);
+      for (int i = 0; i < r && hn < 12; i++) head[hn++] = (char)buf[i];
+      if (r > 0) bytes += r;
+    } else if (!c.connected()) {
+      break;
+    } else {
+      vTaskDelay(pdMS_TO_TICKS(5));
+    }
+  }
+  c.stop();
+  selfLastBytes = bytes;
+  selfLastMs = millis() - t0;
+  return !strncmp(head, "HTTP/1.", 7) && strstr(head, " 200") && bytes > 2000;
+}
+
+// Separate task: HTTP self-test and the loop-stall watchdog. It does not depend
+// on loop() running, so it also catches a hung loop.
+static void healthTask(void*) {
+  vTaskDelay(pdMS_TO_TICKS(15000));  // let the network and server come up
+  uint32_t nextTest = 0;
+  for (;;) {
+    const uint32_t now = millis();
+    if (!otaActive && loopBeat && now - loopBeat > LOOP_STALL_MS) {
+      LOG("loop stalled %lu s: restart\n", (unsigned long)((now - loopBeat) / 1000));
+      delay(100);
+      esp_restart();
+    }
+    if (!otaActive && !rebootAt && (int32_t)(now - nextTest) >= 0) {
+      if (httpSelfTest()) {
+        selfOkAt = millis();
+        selfOkCount = selfOkCount + 1;
+        selfFails = 0;
+      } else {
+        if (selfFails < 255) selfFails = selfFails + 1;
+        LOG("http self-test failed (%u in a row, %lu bytes, %lu ms)\n", (unsigned)selfFails,
+            (unsigned long)selfLastBytes, (unsigned long)selfLastMs);
+        if (selfOkCount && selfFails >= SELFTEST_FAIL_REBOOT && !otaActive) {
+          LOGLN("web server not answering: restart");
+          delay(100);
+          esp_restart();
+        }
+      }
+      nextTest = millis() + (pendingVerify ? 10000 : 60000);
+    }
+    vTaskDelay(pdMS_TO_TICKS(1000));
+  }
+}
+
+// Streams any page in 1 KB chunks instead of one big String.
+struct ChunkOut {
+  static char buf[1024];
+  size_t n = 0;
+  void add(const char* p, size_t l) {
+    while (l) {
+      size_t k = sizeof(buf) - n;
+      if (k > l) k = l;
+      memcpy(buf + n, p, k);
+      n += k;
+      p += k;
+      l -= k;
+      if (n == sizeof(buf)) flush();
+    }
+  }
+  void flush() {
+    if (n) server.sendContent(buf, n);
+    n = 0;
+  }
+  ChunkOut& operator+=(const char* p) { add(p, strlen(p)); return *this; }
+  ChunkOut& operator+=(const String& x) { add(x.c_str(), x.length()); return *this; }
+  ChunkOut& operator+=(char c) { add(&c, 1); return *this; }
+  ChunkOut& operator+=(unsigned char v) { return *this += String((unsigned)v); }  // number, like String
+  ChunkOut& operator+=(int v) { return *this += String(v); }
+  ChunkOut& operator+=(unsigned int v) { return *this += String(v); }
+  ChunkOut& operator+=(long v) { return *this += String(v); }
+  ChunkOut& operator+=(unsigned long v) { return *this += String(v); }
+  ChunkOut& operator+=(float v) { return *this += String(v, 2); }
+};
+char ChunkOut::buf[1024];
+
+static void sendPortal(int code, const char* msg) {
+  chosenIps();
+  server.setContentLength(CONTENT_LENGTH_UNKNOWN);
+  server.send(code, "text/html", "");
+  ChunkOut out;
+  portalPageTo(out, true, cfg, ipBuf, modeIpBuf, msg ? msg : "");
+  out.flush();
+  server.sendContent("");
+}
+
+// Tiny recovery page: static, from flash, no heap. Upload + reboot only.
+static const char RECOVERY_HTML[] PROGMEM =
+    "<!doctype html><html><head><meta name=viewport content='width=device-width,initial-scale=1'>"
+    "<title>Tank recovery</title></head><body><h3>Tank recovery</h3><pre id=st>...</pre>"
+    "<input id=f type=file accept=.bin> <button onclick=up()>Flash</button> <span id=m></span><br><br>"
+    "<button onclick=\"fetch('/reboot',{method:'POST'}).then(()=>m.textContent='Rebooting')\">Reboot</button>"
+    " <a href=/>Full page</a><script>"
+    "fetch('/api/status').then(r=>r.json()).then(j=>st.textContent='fw '+j.fw+'\\nslot '+j.slot+' '+j.app+"
+    "'\\nheap '+j.heap+' max '+j.heap_max+' min '+j.min_free+'\\nup '+j.up_s+' s').catch(e=>{});"
+    "function up(){if(!f.files[0]){m.textContent='Choose the .bin';return;}let x=new XMLHttpRequest();"
+    "x.open('POST','/update');x.upload.onprogress=e=>{if(e.lengthComputable)m.textContent=Math.round(100*e.loaded/e.total)+'%'};"
+    "x.onload=()=>m.textContent=x.status==200?'Flashed. Rebooting.':'Failed: '+x.responseText;"
+    "x.onerror=()=>m.textContent='Link dropped';let b=new FormData();b.append('firmware',f.files[0]);x.send(b);}"
+    "</script></body></html>";
+
+static void handleRecovery() {
+  server.send_P(200, "text/html", RECOVERY_HTML);
+}
+
+// POST /reboot: restart only, no setting changes.
+static void handleReboot() {
+  server.send(200, "text/plain", "rebooting");
+  LOGLN("reboot requested over HTTP");
+  armReboot();
+}
+
 static void handleSave() {
   Field fields[40];
   memset(fields, 0, sizeof(fields));
@@ -429,8 +679,7 @@ static void handleSave() {
   if (!applyFields(cfg, true, fields, n, err, sizeof(err))) {
     strncpy(pageErr, err, sizeof(pageErr) - 1);
     pageErr[sizeof(pageErr) - 1] = 0;
-    chosenIps();
-    server.send(400, "text/html", portalPage(true, cfg, ipBuf, modeIpBuf, pageErr));
+    sendPortal(400, pageErr);
     return;
   }
   saveCfg(cfg);
@@ -453,8 +702,7 @@ static void handleCalibrate() {
   }
   char msg[80];
   const bool ok = runCalibrate(fields, n, msg, sizeof(msg));
-  chosenIps();
-  server.send(ok ? 200 : 400, "text/html", portalPage(true, cfg, ipBuf, modeIpBuf, msg));
+  sendPortal(ok ? 200 : 400, msg);
 }
 
 static void handleReset() {
@@ -467,9 +715,12 @@ static void handleUpdateFinish() {
   if (!otaOk || Update.hasError()) {
     Update.abort();
     otaOk = false;
+    otaActive = false;
     server.send(500, "text/plain", Update.errorString());
+    if (bleReleased) armReboot();  // Bluetooth memory was given up: restart clean
     return;
   }
+  LOG("update ok, %u bytes, rebooting\n", (unsigned)Update.progress());
   server.send(200, "text/plain", "ok");
   armReboot();
 }
@@ -478,13 +729,25 @@ static void handleUpdateUpload() {
   HTTPUpload& up = server.upload();
   if (up.status == UPLOAD_FILE_START) {
     otaOk = false;
-    LOG("update %s\n", up.filename.c_str());
+    otaActive = true;  // fix6: sensor work, BLE updates and watchdogs pause
+    loopBeat = millis();
+    // An upload is arriving through this image, so OTA works here: confirm it, so a
+    // failed next image falls back to this one and not to an older one.
+    markAppValid("OTA upload started through it");
+    LOG("update %s, heap free %lu block %lu\n", up.filename.c_str(), (unsigned long)ESP.getFreeHeap(),
+        (unsigned long)ESP.getMaxAllocHeap());
+    if (ESP.getMaxAllocHeap() < OTA_BLE_RELEASE_BLOCK && !bleReleased) {
+      BLEDevice::deinit(true);  // give the Bluetooth memory back; a reboot follows anyway
+      bleReleased = true;
+      LOG("update: Bluetooth released, block now %lu\n", (unsigned long)ESP.getMaxAllocHeap());
+    }
     if (!Update.begin(UPDATE_SIZE_UNKNOWN)) {
       LOG("update begin %s\n", Update.errorString());
       return;
     }
     otaOk = true;
   } else if (up.status == UPLOAD_FILE_WRITE) {
+    loopBeat = millis();
     if (!otaOk) return;
     if (Update.write(up.buf, up.currentSize) != up.currentSize) {
       otaOk = false;
@@ -496,6 +759,9 @@ static void handleUpdateUpload() {
   } else if (up.status == UPLOAD_FILE_ABORTED) {
     Update.abort();
     otaOk = false;
+    otaActive = false;
+    LOGLN("update aborted (link dropped)");
+    if (bleReleased) armReboot();
   }
 }
 
@@ -566,12 +832,15 @@ static String wifiListJson(bool start) {
 static void startHttp() {
   server.on("/", HTTP_GET, []() {
     pageErr[0] = 0;
-    chosenIps();
-    server.send(200, "text/html", portalPage(true, cfg, ipBuf, modeIpBuf, ""));
+    sendPortal(200, "");  // fix6: streamed in 1 KB chunks, no 10 KB String
   });
   server.on("/api/status", HTTP_GET, []() {
     server.send(200, "application/json", statusJson());
+    httpOkAt = millis();
   });
+  server.on("/recovery", HTTP_GET, handleRecovery);  // fix6: tiny upload + reboot page
+  server.on("/update", HTTP_GET, handleRecovery);
+  server.on("/reboot", HTTP_POST, handleReboot);    // fix6: restart, no setting change
   server.on("/api/wifi", HTTP_GET, []() {
     server.send(200, "application/json", wifiListJson(server.hasArg("start")));
   });
@@ -1098,9 +1367,12 @@ void setup() {
     saveTrim();
   }
   migrateGeometry();
+  readAppState();
   startRadio();
   startHttp();
   chosenIps();
+  loopBeat = millis();
+  xTaskCreatePinnedToCore(healthTask, "health", 4096, nullptr, 1, nullptr, 0);
   LOG("open http://%s:%u\n", bleIp(), HTTP_PORT);
 }
 
@@ -1120,13 +1392,21 @@ void loop() {
     lastTemp = now;
     sampleBoardTemp();
   }
-  serviceRange(now);
-  serviceFault(now);
+  if (!otaActive) {  // fix6: no sensor work while an image is being written
+    serviceRange(now);
+    serviceFault(now);
+  }
   logRangeStatus(now);
+  serviceHealth(now);
   if (cfg.mode != MODE_NONE && (lastSend == 0 || now - lastSend >= SEND_MS)) {
     lastSend = now;
     sendStatus(smoothCm, reportedPercent(), reportedOk());
   }
-  blePublishIp(bleIp());
-  if (rebootAt && (int32_t)(now - rebootAt) >= 0) ESP.restart();
+  if (!otaActive && !bleReleased) blePublishIp(bleIp());
+  if (rebootAt && (int32_t)(now - rebootAt) >= 0) {
+    // A deliberate reboot (save, reset, /reboot, OTA) of a still-pending image that is
+    // working right now must not count as a failure, or the bootloader would roll back.
+    if (pendingVerify && healthNow(now)) markAppValid("healthy at a requested reboot");
+    ESP.restart();
+  }
 }
