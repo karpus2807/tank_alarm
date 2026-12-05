@@ -136,6 +136,17 @@ Off at every boot, nothing is stored. `POST /lab?mode=N[&n=60][&min=15]` starts,
 - `GET /api/lab/live`: about 1.2-1.8 KB for 1 Hz polling: state, heap, params, pulses-per-ping counts, 5 cm histogram (25 bins, last = no echo), last 10 batch results, last 60 readings, last 8 pings `[seq,cm,pulses,rise1,fall1,rise2,fall2,rise3,fall3,gap_ms,flags]`.
 - No sensor power-cycle knob: the JSN-SR04T VCC is wired to the board 5V pin, no GPIO controls it.
 
+### fix9 strategy knobs (same `/lab/apply`, ring is 236 pings in fix9)
+
+| Arg | Meaning | Bounds |
+|---|---|---|
+| `strat` | stage after each batch: 0 none (fix8), 1 NewPing `ping_median` (median of valid pings), 2 collect until `k` valid then median (fail if fewer), 3 output only when two batches agree within `tol`, 4 median + EMA (`ema` %), 5 jump reject (> `jump` cm needs 3 agreeing batches), 6 1D Kalman | 0-6 |
+| `pull` | ECHO input during the lab: 0 plain, 1 pull-up, 2 pull-down (plain INPUT again at stop) | 0-2 |
+| `minc` / `maxc` | valid range gate per ping, cm (outside = rejected, counted as `close` / `far`) | 0-250 / 1-250 |
+| `k` / `tol` / `ema` / `jump` | strategy parameters | 1-50 / 1-50 / 1-100 / 1-100 |
+
+`/api/lab` and `/api/lab/live` add `"s"`: `pn` pings, `p22` pings 21-24 cm, `p27` pings 26-28 cm, `close`, `far`, `noecho`, `batches`, `out` / `fail` strategy outputs, `o22` / `o27` outputs near 22 / 26-28 cm, `oh` output buckets (same as `hist_names`), `last` 10 outputs. The page has one-click project presets.
+
 ### `GET /recovery` (also `GET /update`)
 
 fix6 and later. Tiny static page (from flash, no heap): firmware upload to `POST /update` and a reboot button. Use it when the full page is slow.
