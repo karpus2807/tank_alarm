@@ -120,10 +120,8 @@ fun SettingsPage(api: DeviceApi, tankSide: Boolean, url: String) {
             NumberField("Auto reset below %", current.reset, Modifier.fillMaxWidth()) { form = current.copy(reset = it) }
             Text("Beeps", fontWeight = FontWeight.Bold)
             Text("Times 0 keeps going until mute.")
-            BeepEditor("Low", current.low) { form = current.copy(low = it) }
-            BeepEditor("Mid", current.mid) { form = current.copy(mid = it) }
-            BeepEditor("High", current.high) { form = current.copy(high = it) }
-            BeepEditor("Full", current.fullAlarm) { form = current.copy(fullAlarm = it) }
+            Text("The alarm sounds only at this % or when the level sensor is wet.")
+            BeepEditor("Alarm", current.fullAlarm) { form = current.copy(fullAlarm = it) }
             Text("Ultrasonic calibration", fontWeight = FontWeight.Bold)
             NumberField("Current water %", nowLevel, Modifier.fillMaxWidth()) { nowLevel = it }
             Button(onClick = {

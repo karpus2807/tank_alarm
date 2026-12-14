@@ -34,6 +34,8 @@ class SirenService : Service() {
     private var player: MediaPlayer? = null
     private var wake: PowerManager.WakeLock? = null
     private var playing = false
+    private var offlineMisses = 0
+    private var offlineShown = false
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -45,7 +47,15 @@ class SirenService : Service() {
         } else {
             startForeground(NOTE_ID, note)
         }
-        if (job == null) job = scope.launch { watch() }
+        if (job?.isActive != true) {
+            job = scope.launch {
+                // Keep watching even if one round throws (network, bad JSON, MediaPlayer).
+                while (currentCoroutineContext().isActive) {
+                    runCatching { watch() }
+                    delay(3000)
+                }
+            }
+        }
         return START_STICKY
     }
 
@@ -66,6 +76,12 @@ class SirenService : Service() {
             val hold = prefs.getInt(HOLD, -1)
             val status = runCatching { api.status(url) }.getOrNull()
             misses = if (status == null) misses + 1 else 0
+            offlineMisses = if (status == null) offlineMisses + 1 else 0
+            val offline = offlineMisses >= OFFLINE_MISSES
+            if (offline != offlineShown) {
+                offlineShown = offline
+                withContext(Dispatchers.Main) { runCatching { notifyOffline(offline) } }
+            }
             // The alarm may have been given a new IP: find it again by MAC and save it for the app too.
             if (misses >= 8 && System.currentTimeMillis() - lastFind > 60_000L) {
                 lastFind = System.currentTimeMillis()
@@ -79,7 +95,7 @@ class SirenService : Service() {
             }
             val on = phoneSiren(status, prefs.getInt(HOLD, -1))
             withContext(Dispatchers.Main) {
-                if (on) startSiren() else stopSiren()
+                runCatching { if (on) startSiren() else stopSiren() }
                 notify(on)
             }
             delay(2000)
@@ -126,6 +142,33 @@ class SirenService : Service() {
         channel.setSound(null, null)
         channel.description = "Siren while the tank relay is on"
         manager.createNotificationChannel(channel)
+        val off = NotificationChannel(CHANNEL_OFFLINE, "Alarm offline", NotificationManager.IMPORTANCE_DEFAULT)
+        off.description = "The alarm node stopped answering"
+        manager.createNotificationChannel(off)
+    }
+
+    private fun notifyOffline(offline: Boolean) {
+        val manager = getSystemService(NotificationManager::class.java)
+        if (!offline) {
+            manager.cancel(OFFLINE_ID)
+            return
+        }
+        val open = PendingIntent.getActivity(
+            this,
+            1,
+            Intent(this, MainActivity::class.java),
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+        )
+        manager.notify(
+            OFFLINE_ID,
+            NotificationCompat.Builder(this, CHANNEL_OFFLINE)
+                .setSmallIcon(android.R.drawable.stat_notify_error)
+                .setContentTitle("Alarm node not reachable")
+                .setContentText("No reply from the alarm for 30 s. The phone siren cannot follow it.")
+                .setContentIntent(open)
+                .setOnlyAlertOnce(true)
+                .build(),
+        )
     }
 
     private fun notify(alarming: Boolean) {
@@ -155,6 +198,9 @@ class SirenService : Service() {
         const val HOLD = "mute_hold"
         private const val CHANNEL = "tank-siren"
         private const val NOTE_ID = 41
+        private const val CHANNEL_OFFLINE = "tank-offline"
+        private const val OFFLINE_ID = 42
+        private const val OFFLINE_MISSES = 15 // x 2 s = 30 s
     }
 }
 

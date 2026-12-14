@@ -16,9 +16,6 @@ data class PortalForm(
     val empty: String,
     val full: String,
     val reset: String,
-    val low: BeepFields,
-    val mid: BeepFields,
-    val high: BeepFields,
     val fullAlarm: BeepFields,
 ) {
     fun saveFields(pass: String, joinTank: Boolean): Map<String, String> {
@@ -28,9 +25,6 @@ data class PortalForm(
         fields["empty"] = empty
         fields["full"] = full
         fields["rb"] = reset
-        fields.putBeep("l", "low", low)
-        fields.putBeep("m", "mid", mid)
-        fields.putBeep("h", "high", high)
         fields.putBeep("c", "crit", fullAlarm)
         return fields
     }
@@ -60,9 +54,6 @@ fun parsePortal(html: String): PortalForm {
         empty = value("empty"),
         full = value("full"),
         reset = value("rb"),
-        low = beep("l", "low"),
-        mid = beep("m", "mid"),
-        high = beep("h", "high"),
         fullAlarm = beep("c", "crit"),
     )
 }

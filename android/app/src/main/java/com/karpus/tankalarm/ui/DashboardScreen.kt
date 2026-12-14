@@ -208,10 +208,10 @@ fun DashboardScreen(api: DeviceApi = remember { DeviceApi() }) {
                                 color = Color.White,
                                 fontWeight = FontWeight.Bold,
                             )
-                            // Original formula; falls back to empty = 90 cm for UDP-only status.
+                            // Share of the whole 100 cm tank (sensor at the top), next to the usable %.
                             val totalPct = tank.status?.let { status -> totalPercent(status) }
                             Text(
-                                totalPct?.let { "total ${it.toInt()}%" } ?: "total --",
+                                totalPct?.let { "${it.toInt()}% of 100 cm tank" } ?: "-- of 100 cm tank",
                                 color = Color(0xFFB0BEC5),
                             )
                         }
@@ -292,11 +292,12 @@ fun DashboardScreen(api: DeviceApi = remember { DeviceApi() }) {
  * source has no "empty" (the UDP packet does not carry it, which made this show "total --").
  */
 private fun totalPercent(status: DeviceStatus): Double? {
-    val empty = status.emptyCm ?: 90.0
     val distance = status.cm ?: return null
-    if (!(empty > 0)) return null
-    return ((empty - distance) / empty * 100.0).coerceIn(0.0, 100.0)
+    if (distance < 0) return null
+    return ((TANK_TOTAL_CM - distance) / TANK_TOTAL_CM * 100.0).coerceIn(0.0, 100.0)
 }
+
+private const val TANK_TOTAL_CM = 100.0
 
 private data class Readout(val status: DeviceStatus?, val error: String?)
 
