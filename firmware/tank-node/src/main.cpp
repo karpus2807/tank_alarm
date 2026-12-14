@@ -9,10 +9,13 @@
 #include <Preferences.h>
 #include <esp_ota_ops.h>
 #include <esp_timer.h>
+#include <esp_task_wdt.h>
+#include <esp_mac.h>
 #include <soc/gpio_reg.h>
 #include "config.h"
 #include "app_config.h"
 #include "ble_name.h"
+#include "level_filter.h"
 
 // Firmware version, shown in /api/status ("fw") and printed at boot.
 // fix7-lab = fix6-robust + switchable echo tests (console "LAB n" / POST /lab, off at boot),
@@ -29,7 +32,7 @@
 // after the batch: NewPing ping_median, collect-K-valid median, two-agree, median+EMA,
 // jump reject, 1D Kalman. Per-ping and per-output share near 22 cm and 26-28 cm in /api/lab.
 // Static RAM only (about 0.1 KB more than fix8). Normal ranging unchanged.
-#define FW_VERSION "tank-2026.12.05-fix9-strat"
+#define FW_VERSION "tank-2026.12.14-redesign1"
 
 // Raw ping debug lines (every ping). Off by default. Turn on at runtime with
 // the console command "DEBUG 1" (USB or UART0) and off with "DEBUG 0".
@@ -69,35 +72,18 @@ static uint32_t alarmSeen = 0;
 static uint32_t rebootAt = 0;
 static char pageErr[80];
 
-static const int DIST_RING = 11;
-static float distRing[DIST_RING];
-static uint8_t distN = 0;
-static uint8_t distI = 0;
-static float smoothCm = NAN;
-static float rawCm = NAN;
+// Level tracker (redesign 2026-12-14), see level_filter.h.
+static lf::Tracker tracker;
+static float smoothCm = NAN;      // published level from the tracker (name kept for the lab code)
+static float rawCm = NAN;         // last ping
 static float spreadCm = 0;
 static bool readingStable = false;
-static uint32_t tightSince = 0;
-static uint32_t lastAccept = 0;
-static float outAnchor = NAN;
-static uint8_t outRun = 0;
-static float riseAnchor = NAN;
-static uint8_t riseRun = 0;
+static uint32_t lastAccept = 0;   // last time the tracker saw an echo at the level
 static float trimCm = 0;
-// A near batch (more than 3 cm closer than smoothCm) is held back until a few
-// agree. See serviceRange().
-static const int NEAR_N = 4;
-static float nearVals[NEAR_N];
-static uint8_t nearRun = 0;
-// No accepted sample for FAULT_MS means the reading is invalid, not "last value".
-static const uint32_t FAULT_MS = 45000;  // 3 empty 15 s batches
 static bool sensorFault = false;
-// Per-batch echo counters, for the log and /api/status (near_pct, valid_pct).
-static uint16_t batchTries = 0;
-static uint16_t batchNear = 0;
-static uint16_t batchValid = 0;
-static uint8_t lastNearPct = 0;
-static uint8_t lastValidPct = 0;
+static uint32_t pingCount = 0;
+static uint8_t lastNearPct = 0;   // % of valid pings in the window that are NOT the water
+static uint8_t lastValidPct = 0;  // % of pings with any echo
 static bool levelWet = false;
 static float boardC = NAN;
 
@@ -148,78 +134,164 @@ static const char* bleIp() {
   return modeIpBuf[0] ? modeIpBuf : ipBuf;
 }
 
-static bool staBegun = false;
+// ---- Wi-Fi link supervision (redesign 2026-12-14, same approach as the alarm wifi-fix) ----
+// STA_NONE       no home Wi-Fi (LAN or hotspot mode): hotspot only, fixed channel.
+// STA_CONNECTING station-only attempt with a hard timeout. The hotspot is OFF meanwhile,
+//                so the single radio never has to serve two channels (the old code ran
+//                AP+STA and re-scanned every 45 s, which broke the hotspot whenever the
+//                router password was wrong).
+// STA_UP         joined: hotspot + station (the hotspot follows the router channel).
+// STA_FALLBACK   attempt failed or link lost: hotspot ONLY and a retry of the saved
+//                Wi-Fi every STA_RETRY_MS, but never while somebody uses the page.
+enum StaState : uint8_t { STA_NONE, STA_CONNECTING, STA_UP, STA_FALLBACK };
+static StaState staState = STA_NONE;
+static uint32_t staStateAt = 0;
+static uint32_t staLostAt = 0;
+static uint32_t lastHit = 0;  // last time somebody opened the config page
+static const uint32_t STA_CONNECT_TIMEOUT_MS = 20000;
+static const uint32_t STA_LOST_GRACE_MS = 15000;
+static const uint32_t STA_RETRY_MS = 180000;
+static const uint32_t STA_USER_IDLE_MS = 600000;
+static const uint8_t AP_CHANNEL = 6;
+static IPAddress staIp(0, 0, 0, 0);
+
+static void apStart() {
+  WiFi.softAPConfig(TANK_AP_IP, TANK_AP_IP, AP_MASK);
+  ipToBuf(TANK_AP_IP, ipBuf, sizeof(ipBuf));
+  if (!WiFi.softAP(TANK_SSID, cfg.apPass, AP_CHANNEL, 0, 4)) LOGLN("AP failed");
+  else LOG("hotspot %s %s\n", TANK_SSID, ipBuf);
+}
+
+static bool apIsUp() { return (WiFi.getMode() & WIFI_MODE_AP) && WiFi.softAPIP() == TANK_AP_IP; }
+
+static void staBegin() {
+  WiFi.disconnect(false, false);
+  WiFi.mode(WIFI_STA);
+  WiFi.setAutoReconnect(false);
+  WiFi.begin(cfg.ssid, cfg.pass);
+  staState = STA_CONNECTING;
+  staStateAt = millis();
+  staTry = staStateAt;
+  staUp = false;
+  LOG("wifi -> %s (station only, %lu s)\n", cfg.ssid, (unsigned long)(STA_CONNECT_TIMEOUT_MS / 1000));
+}
+
+static void staFallback() {
+  LOG("wifi failed (status %d): hotspot only, retry in %lu s\n", (int)WiFi.status(),
+      (unsigned long)(STA_RETRY_MS / 1000));
+  WiFi.disconnect(false, false);
+  WiFi.mode(WIFI_AP);
+  apStart();
+  staState = STA_FALLBACK;
+  staStateAt = millis();
+  staUp = false;
+  staIp = IPAddress((uint32_t)0);
+}
 
 static void startRadio() {
   WiFi.persistent(false);
   WiFi.setSleep(false);
-  WiFi.mode(WIFI_AP_STA);
-  WiFi.setAutoReconnect(false);
   WiFi.setHostname("tank");
-  WiFi.softAPConfig(TANK_AP_IP, TANK_AP_IP, AP_MASK);
   ipToBuf(TANK_AP_IP, ipBuf, sizeof(ipBuf));
-  if (!WiFi.softAP(TANK_SSID, LINK_PASS, 6)) LOGLN("AP failed");
+  if (cfg.mode == MODE_WIFI && cfg.ssid[0]) {
+    staBegin();
+  } else {
+    WiFi.mode(WIFI_AP);
+    apStart();
+    staState = STA_NONE;
+  }
   if (!wifiUdp) {
     UdpWifi.begin(GROUP_PORT);
     wifiUdp = true;
   }
-  staTry = millis();
-  LOG("hotspot %s %s setup only\n", TANK_SSID, ipBuf);
 }
 
 static void keepHotspot() {
   static uint32_t checked = 0;
   const uint32_t now = millis();
-  if (now - checked < 3000) return;
+  if (now - checked < 10000) return;
   checked = now;
+  if (staState == STA_CONNECTING) return;  // off on purpose during a station attempt
   if (WiFi.scanComplete() == WIFI_SCAN_RUNNING) return;
-  const bool apUp = (WiFi.getMode() & WIFI_MODE_AP) && WiFi.softAPIP() == TANK_AP_IP;
-  if (apUp) return;
-  WiFi.mode(WIFI_AP_STA);
-  WiFi.setAutoReconnect(false);
-  WiFi.softAPConfig(TANK_AP_IP, TANK_AP_IP, AP_MASK);
-  if (WiFi.softAP(TANK_SSID, LINK_PASS, 6)) LOGLN("hotspot restored 192.168.4.1");
-  else LOGLN("AP failed");
+  if (apIsUp()) return;
+  WiFi.mode(staState == STA_UP ? WIFI_AP_STA : WIFI_AP);
+  apStart();
+  LOGLN("hotspot restored");
 }
-
-static IPAddress staIp(0, 0, 0, 0);
 
 static void serviceSta() {
   if (cfg.mode != MODE_WIFI || !cfg.ssid[0]) return;
-  if (WiFi.scanComplete() == WIFI_SCAN_RUNNING) return;
-  if (WiFi.status() == WL_CONNECTED && WiFi.localIP()[0]) {
-    const IPAddress now = WiFi.localIP();
-    const bool changed = now != staIp;
-    if (!staUp || changed) LOG("home ip %s\n", now.toString().c_str());
-    staIp = now;
-    staUp = true;
-    return;
+  const uint32_t now = millis();
+  switch (staState) {
+    case STA_CONNECTING:
+      if (WiFi.status() == WL_CONNECTED && WiFi.localIP()[0]) {
+        staUp = true;
+        staLostAt = 0;
+        staState = STA_UP;
+        staStateAt = now;
+        staIp = WiFi.localIP();
+        LOG("home ip %s\n", staIp.toString().c_str());
+        WiFi.setAutoReconnect(true);  // ride out short router blips while connected
+        WiFi.mode(WIFI_AP_STA);       // hotspot back, on the router's channel
+        apStart();
+      } else if (now - staStateAt >= STA_CONNECT_TIMEOUT_MS) {
+        staFallback();
+      }
+      break;
+    case STA_UP:
+      if (WiFi.status() == WL_CONNECTED && WiFi.localIP()[0]) {
+        staUp = true;
+        staLostAt = 0;
+        if (WiFi.localIP() != staIp) {
+          staIp = WiFi.localIP();
+          LOG("home ip %s\n", staIp.toString().c_str());
+        }
+      } else {
+        staUp = false;
+        if (!staLostAt) staLostAt = now;
+        else if (now - staLostAt >= STA_LOST_GRACE_MS) {
+          LOGLN("wifi lost, new attempt");
+          staBegin();
+        }
+      }
+      break;
+    case STA_FALLBACK:
+      if (now - staStateAt >= STA_RETRY_MS) {
+        const bool userBusy = WiFi.softAPgetStationNum() > 0 && (now - lastHit) < STA_USER_IDLE_MS;
+        if (userBusy) staStateAt = now - STA_RETRY_MS + 30000;  // look again in 30 s
+        else staBegin();
+      }
+      break;
+    default:
+      break;
   }
-  if (staUp || staIp[0]) {
-    staUp = false;
-    staIp = IPAddress((uint32_t)0);
-  }
-  if (WiFi.status() == WL_IDLE_STATUS) return;
-  const uint32_t wait = staBegun ? 45000 : 5000;
-  if (millis() - staTry < wait) return;
-  staTry = millis();
-  staBegun = true;
-  WiFi.setAutoReconnect(false);
-  WiFi.begin(cfg.ssid, cfg.pass);
-  LOG("wifi -> %s\n", cfg.ssid);
 }
+
+// LAN (redesign 2026-12-14): DHCP first; no lease in 30 s = static 192.168.50.50, and
+// from there DHCP is asked again every 2 minutes (the old code stayed static for good
+// while the cable stayed in, which is how the tank got lost on 192.168.50.50).
+// ETH.begin failures back off 5 s instead of retrying on every loop pass.
+static uint32_t ethBeginTry = 0;
+static uint32_t staticSince = 0;
+static bool dhcpProbe = false;
+static const uint32_t DHCP_FIRST_MS = 30000;
+static const uint32_t DHCP_PROBE_MS = 15000;
+static const uint32_t DHCP_RETRY_MS = 120000;
 
 static void serviceEth() {
   if (cfg.mode != MODE_LAN) return;
+  const uint32_t now = millis();
   if (!ethStarted) {
-    if (millis() < 1500) return;
+    if (now < 1500) return;
+    if (ethBeginTry && now - ethBeginTry < 5000) return;
+    ethBeginTry = now;
     ETH.setPollPeriod(10);
     if (!ETH.begin(ETH_PHY_W5500, 1, PIN_ETH_CS, -1, PIN_ETH_RST, SPI2_HOST, PIN_ETH_SCK, PIN_ETH_MISO, PIN_ETH_MOSI, 20)) {
-      LOGLN("LAN hardware failed");
+      LOGLN("LAN hardware failed, retry in 5 s");
       return;
     }
     ethStarted = true;
-    dhcpStart = millis();
+    dhcpStart = now;
     LOGLN("LAN DHCP");
   }
   if (!ETH.linkUp()) {
@@ -227,23 +299,41 @@ static void serviceEth() {
       ETH.config(IPAddress((uint32_t)0), IPAddress((uint32_t)0), IPAddress((uint32_t)0));
       ethStatic = false;
     }
+    dhcpProbe = false;
     noteLanIp(IPAddress((uint32_t)0));
-    dhcpStart = millis();
+    dhcpStart = now;
     return;
   }
-  IPAddress now = ETH.localIP();
-  if (!now[0] && !ethStatic && millis() - dhcpStart >= 30000) {
-    if (ETH.config(FALLBACK_TANK_IP, FALLBACK_GATEWAY, FALLBACK_SUBNET, FALLBACK_DNS)) {
-      ethStatic = true;
-      now = ETH.localIP();
-      LOGLN("LAN static 192.168.50.50");
+  IPAddress ip = ETH.localIP();
+  if (!ethStatic) {
+    if (ip[0]) {
+      if (dhcpProbe) LOGLN("LAN: DHCP lease again, static fallback left");
+      dhcpProbe = false;
+      noteLanIp(ip);
+      return;
     }
-  }
-  if (!now[0]) {
     noteLanIp(IPAddress((uint32_t)0));
+    if (now - dhcpStart >= (dhcpProbe ? DHCP_PROBE_MS : DHCP_FIRST_MS)) {
+      if (ETH.config(FALLBACK_TANK_IP, FALLBACK_GATEWAY, FALLBACK_SUBNET, FALLBACK_DNS)) {
+        ethStatic = true;
+        staticSince = now;
+        dhcpProbe = false;
+        LOGLN("LAN static 192.168.50.50 (DHCP again in 2 min)");
+        noteLanIp(ETH.localIP());
+      } else {
+        dhcpStart = now;
+      }
+    }
     return;
   }
-  noteLanIp(now);
+  noteLanIp(ip);
+  if (now - staticSince >= DHCP_RETRY_MS) {
+    LOGLN("LAN: asking DHCP again");
+    ETH.config(IPAddress((uint32_t)0), IPAddress((uint32_t)0), IPAddress((uint32_t)0));
+    ethStatic = false;
+    dhcpProbe = true;
+    dhcpStart = now;
+  }
 }
 
 static float distanceToPercent(float cm) {
@@ -270,9 +360,18 @@ static void saveTrim() {
   prefs.end();
 }
 
+// Top of the tank (redesign): 95% is 23.5 cm from the sensor, inside the JSN-SR04T's
+// blind zone (about 25 cm, datasheet). The float level sensor (lvl) is the guaranteed
+// path to the alarm. In addition a level that was FOLLOWED continuously up to the
+// sensor's near limit (SENSOR_MIN_CM) is reported as at least the alarm %, until it
+// goes back below TOP_RELEASE_CM. A level reached by a jump never counts.
+static bool topLatched = false;
+
 static float reportedPercent() {
   if (levelWet) return 100.0f;
-  return distanceToPercent(smoothCm);
+  float p = distanceToPercent(smoothCm);
+  if (!isnan(p) && topLatched && p < (float)cfg.critPct) p = (float)cfg.critPct;
+  return p;
 }
 
 static bool reportedOk() {
@@ -320,10 +419,27 @@ static const char* bootSlot = "?";
 static volatile uint8_t labMode = 0;  // fix7 lab state, the rest is in the lab block below
 static uint32_t labSeq = 0, labStartSeq = 0;
 
+static uint32_t udpSeq = 0;
+static bool trialBoot = false;           // software rollback guard, see bootGuard()
+static uint8_t guardBoots = 0;
+static const char* otaStateName = "?";   // bootloader's view of the running image
+
+// Real MACs (redesign): "lan" = the W5500/ETH MAC, "wifi" = the chip's station MAC.
+static void realMacs(char lan[13], char wifi[13]) {
+  uint8_t e[6] = {0}, w[6] = {0};
+  if (ethStarted) ETH.macAddress(e);
+  else esp_read_mac(e, ESP_MAC_ETH);
+  esp_read_mac(w, ESP_MAC_WIFI_STA);
+  macToHex(e, lan);
+  macToHex(w, wifi);
+}
+
 static String statusJson() {
   chosenIps();
   const float cm = smoothCm;
   const float pct = reportedPercent();
+  char lan[13], wifi[13];
+  realMacs(lan, wifi);
   String s = "{\"role\":\"tank\",\"mode\":\"";
   s += modeName(cfg.mode);
   s += "\",\"ap\":\"";
@@ -340,25 +456,10 @@ static String statusJson() {
   s += readingStable ? "1" : "0";
   s += ",\"spread\":";
   s += String(spreadCm, 1);
-  s += ",\"share\":0";
   s += ",\"fault\":";
   s += sensorFault ? "1" : "0";
-  s += ",\"fw\":\"" FW_VERSION "\"";
-  s += ",\"heap\":" + String((unsigned long)ESP.getFreeHeap());  // optional, fix5: free / largest block, bytes
-  s += ",\"heap_max\":" + String((unsigned long)ESP.getMaxAllocHeap());
-  s += ",\"min_free\":" + String((unsigned long)ESP.getMinFreeHeap());  // optional, fix6
-  s += ",\"up_s\":" + String((unsigned long)(millis() / 1000));
-  s += ",\"slot\":\"";
-  s += bootSlot;
-  s += "\",\"app\":\"";
-  s += pendingVerify ? "pending" : "valid";
-  s += "\",\"selftest\":" + String((unsigned long)selfOkCount);
-  s += ",\"selftest_fail\":" + String((unsigned)selfFails);
-  if (labMode) s += ",\"lab\":" + String((unsigned)labMode) + ",\"lab_n\":" + String((unsigned long)(labSeq - labStartSeq));
-  s += ",\"near_pct\":";
-  s += String((unsigned)lastNearPct);
-  s += ",\"valid_pct\":";
-  s += String((unsigned)lastValidPct);
+  s += ",\"top\":";
+  s += topLatched ? "1" : "0";
   s += ",\"lvl\":";
   s += levelWet ? "1" : "0";
   s += ",\"link\":";
@@ -369,6 +470,41 @@ static String statusJson() {
   s += String(cfg.emptyCm, 1);
   s += ",\"full\":";
   s += String(cfg.fullCm, 1);
+  s += ",\"cr\":";
+  s += String((unsigned)cfg.critPct);
+  s += ",\"rb\":";
+  s += String((unsigned)cfg.resetPct);
+  s += ",\"fw\":\"" FW_VERSION "\"";
+  s += ",\"mac\":\"";
+  s += lan;
+  s += "\",\"lan\":\"";
+  s += lan;
+  s += "\",\"wifi\":\"";
+  s += wifi;
+  s += "\"";
+  s += ",\"heap\":" + String((unsigned long)ESP.getFreeHeap());
+  s += ",\"heap_max\":" + String((unsigned long)ESP.getMaxAllocHeap());
+  s += ",\"min_free\":" + String((unsigned long)ESP.getMinFreeHeap());
+  s += ",\"up_s\":" + String((unsigned long)(millis() / 1000));
+  s += ",\"slot\":\"";
+  s += bootSlot;
+  s += "\",\"app\":\"";
+  s += (pendingVerify || trialBoot) ? "pending" : "valid";
+  s += "\",\"ota\":\"";
+  s += otaStateName;
+  s += "\",\"trial\":";
+  s += trialBoot ? "1" : "0";
+  s += ",\"boots\":" + String((unsigned)guardBoots);
+  s += ",\"selftest\":" + String((unsigned long)selfOkCount);
+  s += ",\"selftest_fail\":" + String((unsigned)selfFails);
+  if (labMode) s += ",\"lab\":" + String((unsigned)labMode) + ",\"lab_n\":" + String((unsigned long)(labSeq - labStartSeq));
+  s += ",\"near_pct\":";
+  s += String((unsigned)lastNearPct);
+  s += ",\"valid_pct\":";
+  s += String((unsigned)lastValidPct);
+  s += ",\"clusters\":" + String(tracker.clusters());
+  s += ",\"jumps\":" + String((unsigned long)tracker.jumps());
+  s += ",\"pings\":" + String((unsigned long)pingCount);
   s += "}";
   return s;
 }
@@ -399,69 +535,41 @@ static float quantile(const float* sorted, int n, float q) {
   return sorted[i] * (1.0f - frac) + sorted[i + 1] * frac;
 }
 
-static void copyRing(float* dst) {
-  for (uint8_t i = 0; i < distN; i++) {
-    int idx = (int)distI - (int)distN + (int)i;
-    if (idx < 0) idx += DIST_RING;
-    dst[i] = distRing[idx];
-  }
-}
-
-static bool ringStats(float* median, float* spread) {
-  if (distN < 5) return false;
-  float tmp[DIST_RING];
-  copyRing(tmp);
-  sortFloats(tmp, distN);
-  *median = quantile(tmp, distN, 0.5f);
-  *spread = quantile(tmp, distN, 0.75f) - quantile(tmp, distN, 0.25f);
-  return true;
-}
-
-static bool captureLevel(float* measured, char* err, size_t errN);
-
+// Calibration (redesign): no blocking batches any more. It uses the tracker's current
+// level, which must be valid and steady, and refuses anything implausible.
 static bool calibrateFrom(float emptyCm, float fullCm, float nowPct, char* err, size_t errN) {
-  if (!(emptyCm > fullCm + 2.0f) || emptyCm > 600 || fullCm < 2) {
-    snprintf(err, errN, "Empty distance must be above the full distance");
+  if (!tankGeometryOk(emptyCm, fullCm, err, errN)) return false;
+  if (!(nowPct >= 0 && nowPct <= 90)) {
+    snprintf(err, errN, "Current level must be 0 to 90%% (the top is in the sensor blind zone)");
     return false;
   }
-  if (nowPct < 0 || nowPct > 100) {
-    snprintf(err, errN, "Current water level must be 0 to 100");
+  if (levelWet) {
+    snprintf(err, errN, "Level sensor is wet: calibrate when the water is lower");
     return false;
   }
-  float measured = 0;
-  if (!captureLevel(&measured, err, errN)) return false;
+  const uint32_t now = millis();
+  if (!tracker.valid() || sensorFault || !tracker.stable(now)) {
+    snprintf(err, errN, "No steady echo right now. Wait for 'steady' and try again");
+    return false;
+  }
+  const float measured = tracker.levelRaw();
   const float span = emptyCm - fullCm;
   const float expected = emptyCm - (nowPct / 100.0f) * span;
   const float offset = measured - expected;
-  if (fabsf(offset) > 25.0f) {
-    snprintf(err, errN, "Reading %.1f cm is too far from %d%%", measured, (int)(nowPct + 0.5f));
+  if (fabsf(offset) > 10.0f) {
+    snprintf(err, errN, "Echo %.1f cm is %.1f cm from %d%%: more than 10 cm, refused", measured, offset, (int)(nowPct + 0.5f));
     return false;
   }
   const float newEmpty = emptyCm + offset;
   const float newFull = fullCm + offset;
-  if (!(newEmpty > newFull + 2.0f) || newEmpty > 600 || newFull < 2) {
-    snprintf(err, errN, "Calibration is outside the sensor range");
-    return false;
-  }
+  if (!tankGeometryOk(newEmpty, newFull, err, errN)) return false;
   cfg.emptyCm = newEmpty;
   cfg.fullCm = newFull;
   trimCm = 0;
   saveCfg(cfg);
   saveTrim();
-  distN = 0;
-  distI = 0;
-  smoothCm = measured;
-  spreadCm = 0;
-  readingStable = true;
-  tightSince = millis();
-  lastAccept = tightSince;
-  outRun = 0;
-  outAnchor = NAN;
-  riseRun = 0;
-  riseAnchor = NAN;
-  nearRun = 0;
-  sensorFault = false;
-  snprintf(err, errN, "Echo %.1f cm is %d%%. Span stays %.1f cm", measured, (int)(nowPct + 0.5f), span);
+  snprintf(err, errN, "Echo %.1f cm is %d%%. Empty %.1f, full %.1f, span %.1f cm", measured, (int)(nowPct + 0.5f),
+           newEmpty, newFull, span);
   return true;
 }
 
@@ -484,13 +592,71 @@ static void readAppState() {
   const esp_partition_t* run = esp_ota_get_running_partition();
   if (run) bootSlot = run->label;
   esp_ota_img_states_t st;
-  if (run && esp_ota_get_state_partition(run, &st) == ESP_OK && st == ESP_OTA_IMG_PENDING_VERIFY) {
-    pendingVerify = true;
-    LOG("app %s: new image, PENDING_VERIFY (needs %lu s healthy, else rollback)\n", bootSlot,
-        (unsigned long)(HEALTH_OK_MS / 1000));
+  if (run && esp_ota_get_state_partition(run, &st) == ESP_OK) {
+    otaStateName = st == ESP_OTA_IMG_PENDING_VERIFY ? "pending_verify"
+                   : st == ESP_OTA_IMG_VALID        ? "valid"
+                   : st == ESP_OTA_IMG_NEW          ? "new"
+                   : st == ESP_OTA_IMG_UNDEFINED    ? "undefined"
+                   : st == ESP_OTA_IMG_INVALID      ? "invalid"
+                                                    : "aborted";
+    if (st == ESP_OTA_IMG_PENDING_VERIFY) pendingVerify = true;
   } else {
-    LOG("app %s: already valid (USB flash or confirmed OTA)\n", bootSlot);
+    otaStateName = "unknown";
   }
+  LOG("app %s: bootloader state %s%s\n", bootSlot, otaStateName,
+      pendingVerify ? " (bootloader rollback armed)" : "");
+}
+
+// Software rollback guard (redesign 2026-12-14). Works even when the bootloader on the
+// board has no rollback support (or the uploader did not mark the image NEW):
+// an image is "on trial" until it has been healthy for HEALTH_OK_MS once; then its
+// version goes to NVS "boot"/"goodfw". Every boot on trial is counted. More than
+// GUARD_MAX_BOOTS boots on trial (crash loop, watchdog loop), or not healthy within
+// HEALTH_DEADLINE_MS: the other OTA slot (the previous firmware) is selected and the
+// board restarts into it.
+static const uint8_t GUARD_MAX_BOOTS = 4;
+
+static bool bootOtherSlot(const char* why) {
+  const esp_partition_t* run = esp_ota_get_running_partition();
+  const esp_partition_t* other = esp_ota_get_next_update_partition(nullptr);
+  esp_app_desc_t d;
+  if (!other || other == run || esp_ota_get_partition_description(other, &d) != ESP_OK) {
+    LOG("rollback (%s): no valid image in the other slot\n", why);
+    return false;
+  }
+  LOG("rollback (%s): booting %s (%s)\n", why, other->label, d.version);
+  Preferences p;
+  if (p.begin("boot", false)) {
+    p.putUChar("tries", 0);
+    p.putString("rolled", FW_VERSION);
+    p.end();
+  }
+  if (esp_ota_set_boot_partition(other) != ESP_OK) {
+    LOGLN("rollback: set boot partition failed");
+    return false;
+  }
+  delay(100);
+  esp_restart();
+  return true;
+}
+
+static void bootGuard() {
+  Preferences p;
+  if (!p.begin("boot", false)) return;
+  String good = p.getString("goodfw", "");
+  uint8_t tries = p.getUChar("tries", 0);
+  trialBoot = good != FW_VERSION;
+  if (!trialBoot) {
+    if (tries) p.putUChar("tries", 0);
+    p.end();
+    return;
+  }
+  if (tries < 255) tries++;
+  p.putUChar("tries", tries);
+  p.end();
+  guardBoots = tries;
+  LOG("boot guard: %s on trial, boot %u of %u\n", FW_VERSION, (unsigned)tries, (unsigned)GUARD_MAX_BOOTS);
+  if (tries > GUARD_MAX_BOOTS) bootOtherSlot("too many boots on trial");
 }
 
 static bool netUp() {
@@ -499,40 +665,57 @@ static bool netUp() {
   return true;  // hotspot / setup mode
 }
 
+static uint32_t lastPingAt = 0;  // sensor loop heartbeat
+
 static bool healthNow(uint32_t now) {
   const bool httpOk = (selfOkAt && now - selfOkAt < 30000) || (httpOkAt && now - httpOkAt < 30000);
-  return netUp() && httpOk && ESP.getFreeHeap() >= HEALTH_FREE_MIN && ESP.getMaxAllocHeap() >= HEALTH_BLOCK_MIN;
+  const bool sensorLoop = labMode || (lastPingAt && now - lastPingAt < 5000);
+  return netUp() && httpOk && sensorLoop && ESP.getFreeHeap() >= HEALTH_FREE_MIN &&
+         ESP.getMaxAllocHeap() >= HEALTH_BLOCK_MIN;
 }
 
 static void markAppValid(const char* why) {
-  if (!pendingVerify) return;
-  if (esp_ota_mark_app_valid_cancel_rollback() == ESP_OK) {
+  if (!pendingVerify && !trialBoot) return;
+  if (pendingVerify && esp_ota_mark_app_valid_cancel_rollback() == ESP_OK) {
     pendingVerify = false;
     appValidated = true;
-    LOG("app %s marked valid (%s)\n", bootSlot, why);
+    otaStateName = "valid";
   }
+  if (trialBoot) {
+    Preferences p;
+    if (p.begin("boot", false)) {
+      p.putString("goodfw", FW_VERSION);
+      p.putUChar("tries", 0);
+      p.end();
+    }
+    trialBoot = false;
+  }
+  LOG("app %s confirmed (%s)\n", bootSlot, why);
 }
 
-// Called every loop(): health check for a pending image + low-heap watchdog.
+// Called every loop(): health check for an image on trial + low-heap watchdog.
 static void serviceHealth(uint32_t now) {
   static uint32_t last = 0;
   static uint32_t lowSince = 0;
+  static bool rollbackTried = false;
   loopBeat = now;
   if (now - last < 1000) return;
   last = now;
   if (otaActive) return;
-  if (pendingVerify) {
+  if (pendingVerify || trialBoot) {
     if (healthNow(now)) {
       if (!healthySince) healthySince = now;
-      if (now - healthySince >= HEALTH_OK_MS) markAppValid("healthy 60 s");
+      if (now - healthySince >= HEALTH_OK_MS) markAppValid("healthy 60 s: network, HTTP, sensor loop, heap");
     } else {
       healthySince = 0;
     }
-    if (pendingVerify && now >= HEALTH_DEADLINE_MS) {
+    if ((pendingVerify || trialBoot) && now >= HEALTH_DEADLINE_MS && !rollbackTried) {
+      rollbackTried = true;
       LOG("app %s not healthy in %lu s: rollback to the previous image\n", bootSlot,
           (unsigned long)(HEALTH_DEADLINE_MS / 1000));
       delay(100);
-      esp_ota_mark_app_invalid_rollback_and_reboot();
+      if (pendingVerify) esp_ota_mark_app_invalid_rollback_and_reboot();
+      bootOtherSlot("not healthy in time");
     }
   }
   const uint32_t freeH = ESP.getFreeHeap();
@@ -644,6 +827,7 @@ struct ChunkOut {
 char ChunkOut::buf[1024];
 
 static void sendPortal(int code, const char* msg) {
+  lastHit = millis();
   chosenIps();
   server.setContentLength(CONTENT_LENGTH_UNKNOWN);
   server.send(code, "text/html", "");
@@ -1697,6 +1881,7 @@ static void handleUpdateUpload() {
     otaOk = true;
   } else if (up.status == UPLOAD_FILE_WRITE) {
     loopBeat = millis();
+    esp_task_wdt_reset();  // a whole upload runs inside one handleClient() call
     if (!otaOk) return;
     if (Update.write(up.buf, up.currentSize) != up.currentSize) {
       otaOk = false;
@@ -1820,7 +2005,7 @@ static void pollUdp() {
   if (!wifiUdp) return;
   int ps = UdpWifi.parsePacket();
   while (ps > 0) {
-    char buf[160];
+    char buf[256];
     int n = UdpWifi.read(buf, sizeof(buf) - 1);
     if (n > 0) {
       buf[n] = 0;
@@ -1845,39 +2030,33 @@ static IPAddress bcastOf(IPAddress ip, IPAddress sn) {
 static void sendStatus(float cm, float pct, bool ok) {
   if (cfg.mode == MODE_NONE) return;
   char lan[13], wifi[13];
-  macToHex(TANK_MAC, lan);
-  macToHex(TANK_WIFI_MAC, wifi);
+  realMacs(lan, wifi);
   char buf[TANK_PACKET_MAX];
-  int used = snprintf(buf, sizeof(buf),
-                      "{\"mac\":\"%s\",\"lan\":\"%s\",\"wifi\":\"%s\",\"role\":\"tank\",\"id\":%u,\"cm\":%.1f,\"pct\":%.1f,\"ok\":%u,\"lvl\":%u,"
-                      "\"lo\":%u,\"md\":%u,\"hi\":%u,\"cr\":%u,\"rb\":%u,\"ls\":%u,\"fault\":%u,",
-                      lan, lan, wifi, TANK_ID, isnan(cm) ? -1.0f : cm, isnan(pct) ? -1.0f : pct, ok ? 1u : 0u,
-                      levelWet ? 1u : 0u, cfg.lowPct, cfg.midPct, cfg.highPct, cfg.critPct, cfg.resetPct, cfg.levelSolid,
-                      sensorFault ? 1u : 0u);
-  const BeepPat* pats[] = {&cfg.low, &cfg.mid, &cfg.high, &cfg.crit};
-  const char* keys[] = {"lp", "mp", "hp", "cp"};
-  for (int i = 0; i < 4 && used > 0 && used < (int)sizeof(buf) - 40; i++) {
-    used += snprintf(buf + used, sizeof(buf) - used, "\"%s\":[%u,%u,%u,%u,%u]%s", keys[i], pats[i]->count,
-                     pats[i]->onMs, pats[i]->innerMs, pats[i]->groupMs, pats[i]->times, i == 3 ? "}" : ",");
-  }
-  if (used > 0 && used < (int)sizeof(buf) && buf[used - 1] != '}') {
-    if (used < (int)sizeof(buf) - 1) {
-      buf[used++] = '}';
-      buf[used] = 0;
-    }
-  }
+  udpSeq++;
+  const int used = snprintf(
+      buf, sizeof(buf),
+      "{\"mac\":\"%s\",\"lan\":\"%s\",\"wifi\":\"%s\",\"role\":\"tank\",\"id\":%u,\"seq\":%lu,\"fw\":\"%s\","
+      "\"cm\":%.1f,\"raw\":%.1f,\"pct\":%.1f,\"ok\":%u,\"lvl\":%u,\"fault\":%u,\"top\":%u,\"empty\":%.1f,\"full\":%.1f,"
+      "\"cr\":%u,\"rb\":%u,\"ls\":%u,\"cp\":[%u,%u,%u,%u,%u]}",
+      lan, lan, wifi, TANK_ID, (unsigned long)udpSeq, FW_VERSION, isnan(cm) ? -1.0f : cm, isnan(rawCm) ? -1.0f : rawCm,
+      isnan(pct) ? -1.0f : pct, ok ? 1u : 0u, levelWet ? 1u : 0u, sensorFault ? 1u : 0u, topLatched ? 1u : 0u,
+      cfg.emptyCm, cfg.fullCm, (unsigned)cfg.critPct, (unsigned)cfg.resetPct, (unsigned)cfg.levelSolid,
+      (unsigned)cfg.crit.count, (unsigned)cfg.crit.onMs, (unsigned)cfg.crit.innerMs, (unsigned)cfg.crit.groupMs,
+      (unsigned)cfg.crit.times);
+  if (used <= 0 || used >= (int)sizeof(buf)) return;
+  // Steady 1 s rate: one subnet broadcast (plus 255.255.255.255 only on the static
+  // fallback, so a phone on another subnet still hears it) and a unicast to the alarm.
+  const bool peer = alarmSeen && alarmPeer[0] && millis() - alarmSeen < 60000;
   if (cfg.mode == MODE_AP && wifiUdp) {
     sendUdp(bcastOf(TANK_AP_IP, AP_MASK), buf);
-    sendUdp(IPAddress(255, 255, 255, 255), buf);
-    if (alarmSeen && alarmPeer[0]) sendUdp(alarmPeer, buf);
+    if (peer) sendUdp(alarmPeer, buf);
   } else if (cfg.mode == MODE_WIFI && wifiUdp && staUp) {
     sendUdp(bcastOf(WiFi.localIP(), WiFi.subnetMask()), buf);
-    sendUdp(IPAddress(255, 255, 255, 255), buf);
-    if (alarmSeen && alarmPeer[0]) sendUdp(alarmPeer, buf);
+    if (peer) sendUdp(alarmPeer, buf);
   } else if (cfg.mode == MODE_LAN && wifiUdp && ethIp[0]) {
     sendUdp(ETH.broadcastIP(), buf);
-    sendUdp(IPAddress(255, 255, 255, 255), buf);
-    if (alarmSeen && alarmPeer[0]) sendUdp(alarmPeer, buf);
+    if (ethStatic) sendUdp(IPAddress(255, 255, 255, 255), buf);
+    if (peer) sendUdp(alarmPeer, buf);
   }
 }
 
@@ -1888,37 +2067,14 @@ static float echoUsToCm(unsigned long us) {
   return (float)us / 58.2f;
 }
 
-// Near-echo plausibility gate.
-// The JSN-SR04T has one transducer and its blind zone is about 25 cm (datasheet).
-// On this tank it reports a tight false echo at 20.0-23.8 cm (mean 22.5) on 88-98%
-// of pings, while the water is lower. The level sensor sits at the full mark
-// (about 20 cm under the lid), so while it reads DRY the water cannot be that
-// close. Echoes nearer than max(full + 5 cm, 25 cm) are then rejected. 25 cm sits
-// above the whole false cluster (max 23.8 cm seen) and matches the datasheet blind
-// zone. This only READS levelWet; the level sensor code is unchanged.
-static const float NEAR_GATE_MARGIN_CM = 5.0f;
-static const float BLIND_ZONE_CM = 25.0f;
-static float nearGateCm() {
-  float g = cfg.fullCm + NEAR_GATE_MARGIN_CM;
-  if (g < BLIND_ZONE_CM) g = BLIND_ZONE_CM;
-  return g;
-}
-
-static bool echoNear(float d) {
-  return !isnan(d) && !levelWet && d < nearGateCm();
-}
-
-// Closer than 20 cm is treated as the probe ringing, not water.
-static bool echoOk(float d, bool calibrate) {
-  if (!(d >= 20.0f && d <= 450.0f)) return false;
-  if (echoNear(d)) return false;
-  if (calibrate || !(cfg.emptyCm > cfg.fullCm + 2.0f)) return true;
-  float hi = cfg.emptyCm + 40.0f;
-  if (hi > 450.0f) hi = 450.0f;
-  float lo = cfg.fullCm - 5.0f;
-  if (lo < 20.0f) lo = 20.0f;
-  return d >= lo && d <= hi;
-}
+// ---- ranging (redesign 2026-12-14) ----
+// One ping every PING_GAP_MS (200 ms: the datasheet asks for >= 60 ms, the closed tank
+// rings longer). Every ping goes to the level tracker (level_filter.h); once a second
+// the tracker clusters the last 20 s of pings and follows the water. See that file.
+static const uint32_t PING_GAP_MS = 200;
+static const unsigned long PING_TIMEOUT_US = 9000;  // 155 cm; the tank is 100 cm deep
+static const float SENSOR_MIN_CM = 25.5f;           // JSN-SR04T blind zone (~25 cm)
+static const float TOP_RELEASE_CM = 27.0f;
 
 static float pingCm() {
   digitalWrite(PIN_TRIG, LOW);
@@ -1926,298 +2082,62 @@ static float pingCm() {
   digitalWrite(PIN_TRIG, HIGH);
   delayMicroseconds(20);
   digitalWrite(PIN_TRIG, LOW);
-  const unsigned long us = pulseIn(PIN_ECHO, HIGH, 25000UL);
+  const unsigned long us = pulseIn(PIN_ECHO, HIGH, PING_TIMEOUT_US);
   const float cm = echoUsToCm(us);
   if (dbgRaw) LOG("PING us=%lu cm=%.1f\n", us, isnan(cm) ? -1.0f : cm);
-  if (isnan(cm)) {
-    rawCm = NAN;
-    return NAN;
-  }
   rawCm = cm;
-  if (us < 1164 || us > 24000) return NAN;
-  return rawCm;
-}
-
-static const int HIGH_N = 21;
-static const int COLLECT_MAX = 60;  // valid-echo buffer size
-// With the near gate most pings can be rejected, so a batch may take up to
-// MAX_TRIES pings (about 12 s at 80 ms) and needs only MIN_BATCH agreeing echoes.
-static const int MAX_TRIES = 75;   // 75 x 200 ms = 15 s per batch at most
-static const int CAL_TRIES = 40;   // calibration blocks the loop: 2 x 8 s at most
-static const int MIN_BATCH = 5;
-// 200 ms between ping starts (was 60, then 80). The datasheet asks for 60 ms or
-// more "to prevent the influence of the transmitted signal on the echo signal".
-// Live data at 80 ms: 88-98% of pings read 20.0-23.8 cm (the end of the module's
-// blind window), and every reading outside that cluster (26-39 cm and <20 cm)
-// came on the same phase of the loop's 2 s cycle, i.e. on the ping that follows
-// the board-temperature read, which is a slightly longer gap. That fits a closed
-// tank still ringing from the previous ping when the receiver opens. 200 ms gives
-// the sound far more time to die away. Cost: a full 21-echo batch takes about
-// 4.2 s instead of 1.7 s. This is a hypothesis to confirm with near_pct after flashing.
-static const uint32_t PING_GAP_MS = 200;
-
-// The nearer echo is a second reflection. Keep the farther cluster.
-static int higherSide(const float* in, int n, float* out, int cap, bool* splitOut) {
-  if (splitOut) *splitOut = false;
-  if (n <= 0) return 0;
-  float sorted[COLLECT_MAX];
-  const int m = n < COLLECT_MAX ? n : COLLECT_MAX;
-  for (int i = 0; i < m; i++) sorted[i] = in[i];
-  sortFloats(sorted, m);
-  int split = -1;
-  float bestGap = 2.0f;
-  for (int i = 2; i <= m - 4; i++) {
-    const float gap = sorted[i + 1] - sorted[i];
-    if (gap > bestGap) {
-      bestGap = gap;
-      split = i;
-    }
-  }
-  int written = 0;
-  if (split >= 0) {
-    if (splitOut) *splitOut = true;
-    const float cut = sorted[split];
-    for (int i = 0; i < n && written < cap; i++) {
-      if (in[i] > cut) out[written++] = in[i];
-    }
-    return written;
-  }
-  for (int i = 0; i < n && written < cap; i++) out[written++] = in[i];
-  return written;
-}
-
-// Median, reject readings far from it, then average what remains.
-static bool robustDistance(const float* in, int n, float* value, float* span) {
-  if (n < MIN_BATCH || n > HIGH_N) return false;
-  float work[HIGH_N];
-  for (int i = 0; i < n; i++) work[i] = in[i];
-  sortFloats(work, n);
-  const float med = quantile(work, n, 0.5f);
-  float dev[HIGH_N];
-  for (int i = 0; i < n; i++) dev[i] = fabsf(work[i] - med);
-  sortFloats(dev, n);
-  float limit = quantile(dev, n, 0.5f) * 3.0f;
-  if (limit < 0.4f) limit = 0.4f;
-  float kept[HIGH_N];
-  int k = 0;
-  for (int i = 0; i < n; i++) {
-    if (fabsf(work[i] - med) <= limit) kept[k++] = work[i];
-  }
-  if (k < 5) return false;
-  sortFloats(kept, k);
-  int trim = k / 10;
-  if (trim < 1 && k >= 8) trim = 1;
-  if (k - 2 * trim < 3) trim = 0;
-  float sum = 0;
-  for (int i = trim; i < k - trim; i++) sum += kept[i];
-  *value = sum / (float)(k - 2 * trim);
-  *span = kept[k - trim - 1] - kept[trim];
-  return true;
-}
-
-static bool blockingBatch(float* value, float* span, bool calibrate) {
-  float valid[COLLECT_MAX];
-  float high[COLLECT_MAX];
-  int n = 0;
-  for (int i = 0; i < CAL_TRIES && higherSide(valid, n, high, COLLECT_MAX, nullptr) < HIGH_N; i++) {
-    const float d = pingCm();
-    if (echoOk(d, calibrate) && n < COLLECT_MAX) valid[n++] = d;
-    if (i + 1 < CAL_TRIES) delay(PING_GAP_MS);
-  }
-  float use[HIGH_N];
-  const int hn = higherSide(valid, n, high, COLLECT_MAX, nullptr);
-  const int useN = hn > HIGH_N ? HIGH_N : hn;
-  if (useN < 8) return false;  // calibration still wants 8+ echoes
-  const int start = hn - useN;
-  for (int i = 0; i < useN; i++) use[i] = high[start + i];
-  if (!robustDistance(use, useN, value, span)) return false;
-  if (*span > (calibrate ? 1.5f : 2.5f)) return false;
-  return true;
-}
-
-static bool captureLevel(float* measured, char* err, size_t errN) {
-  float first = 0, second = 0, span = 0;
-  if (!blockingBatch(&first, &span, true)) {
-    snprintf(err, errN, "No steady echo from the water. Check the sensor, then try again");
-    return false;
-  }
-  delay(80);
-  if (!blockingBatch(&second, &span, true)) {
-    snprintf(err, errN, "Sensor is jumping. Keep the water still and try again");
-    return false;
-  }
-  if (fabsf(first - second) > 1.0f) {
-    snprintf(err, errN, "Reading moved during calibration. Try again");
-    return false;
-  }
-  *measured = (first + second) * 0.5f;
-  return true;
-}
-
-static void acceptSample(float sample, float span, uint32_t now) {
-  spreadCm = span;
-  float ringMed = 0;
-  float ringSpread = 0;
-  bool snapped = false;
-  if (distN >= 5 && ringStats(&ringMed, &ringSpread) && fabsf(sample - ringMed) > 8.0f) {
-    if (!isnan(outAnchor) && fabsf(sample - outAnchor) <= 3.0f) outRun++;
-    else outRun = 1;
-    outAnchor = sample;
-    if (outRun < 3) return;
-    distN = 0;
-    distI = 0;
-    readingStable = false;
-    tightSince = 0;
-    snapped = true;
-  }
-  if (!isnan(smoothCm) && !snapped && smoothCm - sample > 0.35f) {
-    if (!isnan(riseAnchor) && fabsf(sample - riseAnchor) <= 0.5f) riseRun++;
-    else riseRun = 1;
-    riseAnchor = sample;
-    if (riseRun < 4) return;
-  } else {
-    riseRun = 0;
-    riseAnchor = NAN;
-  }
-  distRing[distI] = sample;
-  distI = (distI + 1) % DIST_RING;
-  if (distN < DIST_RING) distN++;
-  outRun = 0;
-  outAnchor = NAN;
-  lastAccept = now;
-  if (snapped || isnan(smoothCm)) smoothCm = sample;
-  else {
-    const float alpha = (sample > smoothCm) ? 0.45f : 0.16f;
-    smoothCm += alpha * (sample - smoothCm);
-  }
-  if (!ringStats(&ringMed, &ringSpread)) return;
-  if (distN >= 5 && ringSpread <= 3.0f) {
-    if (!tightSince) tightSince = now;
-    if (now - tightSince >= 1500) readingStable = true;
-  } else {
-    tightSince = 0;
-    readingStable = false;
-  }
+  pingCount++;
+  lastPingAt = millis();
+  return cm;
 }
 
 static void serviceRange(uint32_t now) {
-  static float valid[COLLECT_MAX];
-  static int validN = 0;
-  static int tries = 0;
-  static uint32_t lastPingAt = 0;
-  if (lastPingAt && (uint32_t)(now - lastPingAt) < PING_GAP_MS) return;
-  lastPingAt = now;
-  const float d = pingCm();
-  tries++;
-  batchTries++;
-  if (echoNear(d)) batchNear++;
-  if (echoOk(d, false) && validN < COLLECT_MAX) {
-    valid[validN++] = d;
-    batchValid++;
+  static uint32_t lastPing = 0;
+  static uint32_t lastUpd = 0;
+  if (!lastPing || now - lastPing >= PING_GAP_MS) {
+    lastPing = now;
+    tracker.addPing(now, pingCm());
   }
-  float high[COLLECT_MAX];
-  bool split = false;
-  const int hn = higherSide(valid, validN, high, COLLECT_MAX, &split);
-  if (hn < HIGH_N && tries < MAX_TRIES) return;
-  float use[HIGH_N];
-  const int useN = hn > HIGH_N ? HIGH_N : hn;
-  const int start = hn - useN;
-  for (int i = 0; i < useN; i++) use[i] = high[start + i];
-  validN = 0;
-  tries = 0;
-  lastNearPct = batchTries ? (uint8_t)((100u * batchNear) / batchTries) : 0;
-  lastValidPct = batchTries ? (uint8_t)((100u * batchValid) / batchTries) : 0;
-  batchTries = batchNear = batchValid = 0;
-  float sample = 0, span = 0;
-  if (useN < MIN_BATCH || !robustDistance(use, useN, &sample, &span) || span > 2.5f) {
-    if (lastAccept && now - lastAccept > 35000) {
-      readingStable = false;
-      tightSince = 0;
-    }
-    return;
+  if (lastUpd && now - lastUpd < 1000) return;
+  lastUpd = now;
+  tracker.update(now);
+  smoothCm = tracker.cm();
+  readingStable = tracker.stable(now);
+  spreadCm = tracker.spread();
+  if (tracker.valid()) lastAccept = tracker.lastSupport();
+  const uint16_t tot = tracker.totalN();
+  const uint16_t val = tracker.validN();
+  const uint16_t on = tracker.supportN() < val ? tracker.supportN() : val;
+  lastValidPct = tot ? (uint8_t)((100u * val) / tot) : 0;
+  lastNearPct = val ? (uint8_t)((100u * (val - on)) / val) : 0;  // valid pings NOT on the tracked level
+  if (!isnan(smoothCm) && tracker.byTrack() && smoothCm <= SENSOR_MIN_CM) {
+    if (!topLatched) LOG("TOP: level followed up to %.1f cm (sensor near limit): >= %u%%\n", smoothCm, (unsigned)cfg.critPct);
+    topLatched = true;
+  } else if (topLatched && (isnan(smoothCm) || smoothCm > TOP_RELEASE_CM || !tracker.byTrack())) {
+    topLatched = false;
+    LOGLN("TOP released");
   }
-  // A batch that is only the nearer echo can be the false reflection seen in the
-  // 5 minute sample, about 6 cm closer than the real surface. Hold it back, but
-  // not forever: if NEAR_N batches in a row agree within 1 cm, the water really
-  // is there (it rose while the sensor was unsteady) and the reading snaps to it.
-  // The old code rejected every such batch for good and froze the reading.
-  if (!split && !isnan(smoothCm) && smoothCm - sample > 3.0f) {
-    if (nearRun > 0 && fabsf(sample - nearVals[nearRun - 1]) > 1.0f) nearRun = 0;
-    nearVals[nearRun++] = sample;
-    LOG("NEAR batch %.1f cm vs %.1f cm, run %u/%d\n", sample, smoothCm, (unsigned)nearRun, NEAR_N);
-    if (nearRun < NEAR_N) return;
-    float lo = nearVals[0], hi = nearVals[0], sum = 0;
-    for (int i = 0; i < NEAR_N; i++) {
-      if (nearVals[i] < lo) lo = nearVals[i];
-      if (nearVals[i] > hi) hi = nearVals[i];
-      sum += nearVals[i];
-    }
-    if (hi - lo > 1.5f) {  // drifting, not agreeing: drop the oldest and keep collecting
-      for (int i = 1; i < NEAR_N; i++) nearVals[i - 1] = nearVals[i];
-      nearRun = NEAR_N - 1;
-      return;
-    }
-    // Snap. Seed the ring with the agreeing batches so the reading is steady
-    // right away instead of reporting "unsteady" for another ~10 s.
-    LOG("NEAR snap to %.1f cm (was %.1f)\n", sum / NEAR_N, smoothCm);
-    distN = 0;
-    distI = 0;
-    for (int i = 0; i < NEAR_N; i++) {
-      distRing[distI] = nearVals[i];
-      distI = (distI + 1) % DIST_RING;
-      distN++;
-    }
-    distRing[distI] = sample;
-    distI = (distI + 1) % DIST_RING;
-    distN++;
-    smoothCm = sum / NEAR_N;
-    spreadCm = hi - lo;
-    outRun = 0;
-    outAnchor = NAN;
-    riseRun = 0;
-    riseAnchor = NAN;
-    nearRun = 0;
-    lastAccept = now;
-    readingStable = true;
-    tightSince = now - 1500;
-    return;
-  }
-  nearRun = 0;
-  acceptSample(sample, span, now);
 }
 
-// No accepted sample for FAULT_MS: drop the stale value so nothing shows or
-// sends it as a live reading. "ok" stays 0, "fault" is 1, cm and pct go to -1
-// (the alarm node and the Android app already read -1 as "no value").
+// The tracker drops the value after 60 s without an echo near the level: "fault",
+// cm and pct go to -1 (the alarm and the app read -1 as "no value").
 static void serviceFault(uint32_t now) {
-  const bool bad = (uint32_t)(now - lastAccept) > FAULT_MS;  // lastAccept 0: none since boot
-  if (bad && !sensorFault) {
-    sensorFault = true;
-    smoothCm = NAN;
-    distN = 0;
-    distI = 0;
-    readingStable = false;
-    tightSince = 0;
-    outRun = 0;
-    outAnchor = NAN;
-    riseRun = 0;
-    riseAnchor = NAN;
-    nearRun = 0;
-    LOGLN("FAULT: no valid echo for 45 s, reading invalid");
-  } else if (!bad && sensorFault) {
-    sensorFault = false;
-    LOGLN("FAULT cleared");
+  const bool bad = tracker.fault() || (!tracker.valid() && now > 90000);
+  if (bad != sensorFault) {
+    sensorFault = bad;
+    LOGLN(bad ? "FAULT: no trustworthy echo, value dropped" : "FAULT cleared");
   }
 }
 
-// One status line every 5 s: enough to see the filter state over USB.
+// One status line every 5 s.
 static void logRangeStatus(uint32_t now) {
   static uint32_t last = 0;
   if (now - last < 5000) return;
   last = now;
-  LOG("RANGE sm=%.1f raw=%.1f spread=%.1f stable=%d fault=%d lvl=%d near%%=%u valid%%=%u gate=%.1f fw=%s\n",
+  LOG("RANGE cm=%.1f raw=%.1f spread=%.1f stable=%d fault=%d top=%d lvl=%d clusters=%d near%%=%u valid%%=%u jumps=%lu fw=%s\n",
       isnan(smoothCm) ? -1.0f : smoothCm, isnan(rawCm) ? -1.0f : rawCm, spreadCm, readingStable ? 1 : 0,
-      sensorFault ? 1 : 0, levelWet ? 1 : 0, (unsigned)lastNearPct, (unsigned)lastValidPct, nearGateCm(), FW_VERSION);
+      sensorFault ? 1 : 0, topLatched ? 1 : 0, levelWet ? 1 : 0, tracker.clusters(), (unsigned)lastNearPct,
+      (unsigned)lastValidPct, (unsigned long)tracker.jumps(), FW_VERSION);
 }
 
 static bool levelIsWet(uint32_t now) {
@@ -2273,13 +2193,12 @@ static void pollConsole() {
   pollPort(Serial, usbLine, usbLen, false);
 }
 
-// Real tank (Ajay, 2026-12-05): 100 cm deep, sensor on the lid. Water never goes
-// under the outlet 10 cm off the bottom (EMPTY = 90 cm from the sensor) and never
-// over the level sensor 20 cm under the lid (FULL = 20 cm). One time only, replace
-// stored values that are known to be wrong (the 80/20.5 set on the page, the old
-// 140/25 and 150/15 defaults, or an inch mix-up). Anything else Ajay typed is kept.
+// Real tank (Ajay, 2026-12-14): 100 cm deep, echo sensor on the lid, mounted accurately.
+// The bottom 10 cm never empties (EMPTY = 90 cm from the sensor), the top 20 cm never
+// fills (FULL = 20 cm): pct = (90 - cm) / 70 * 100. One time only (GEO_VER 3) the stored
+// values are replaced (the board had 97/29 from an old calibration) and the trim cleared.
 // Calibration on the web page keeps working after this.
-static const uint8_t GEO_VER = 2;
+static const uint8_t GEO_VER = 3;
 static void migrateGeometry() {
   Preferences prefs;
   uint8_t geo = 0;
@@ -2288,19 +2207,12 @@ static void migrateGeometry() {
     prefs.end();
   }
   if (geo >= GEO_VER) return;
-  auto near2 = [](float a, float b) { return fabsf(a - b) < 0.2f; };
-  const bool known = (near2(cfg.emptyCm, 80.0f) && near2(cfg.fullCm, 20.5f)) ||
-                     (near2(cfg.emptyCm, 140.0f) && near2(cfg.fullCm, 25.0f)) ||
-                     (near2(cfg.emptyCm, 150.0f) && near2(cfg.fullCm, 15.0f)) ||
-                     (cfg.emptyCm >= 300.0f && cfg.emptyCm <= 400.0f);
-  if (known && !(near2(cfg.emptyCm, 90.0f) && near2(cfg.fullCm, 20.0f))) {
-    LOG("tank geometry: %.1f/%.1f -> 90.0/20.0 cm\n", cfg.emptyCm, cfg.fullCm);
-    cfg.emptyCm = 90.0f;
-    cfg.fullCm = 20.0f;
-    saveCfg(cfg);
-  } else {
-    LOG("tank geometry kept: empty %.1f full %.1f cm\n", cfg.emptyCm, cfg.fullCm);
-  }
+  LOG("tank geometry: %.1f/%.1f -> 90.0/20.0 cm (one-time migration v%u)\n", cfg.emptyCm, cfg.fullCm, (unsigned)GEO_VER);
+  cfg.emptyCm = 90.0f;
+  cfg.fullCm = 20.0f;
+  saveCfg(cfg);
+  trimCm = 0;
+  saveTrim();
   if (prefs.begin("cfg", false)) {
     prefs.putUChar("geo", GEO_VER);
     prefs.end();
@@ -2313,6 +2225,7 @@ void setup() {
   Serial.setTxTimeoutMs(10);  // never stall the loop when no USB host is reading
   delay(200);
   LOG("boot %s\n", FW_VERSION);
+  bootGuard();  // software rollback guard: counts boots of an image on trial
   pageErr[0] = 0;
   pinMode(PIN_TRIG, OUTPUT);
   pinMode(PIN_ECHO, INPUT);
@@ -2338,6 +2251,16 @@ void setup() {
   }
   chosenIps();
   loopBeat = millis();
+  {
+    // Task watchdog on loop(): 20 s (nothing in loop may block that long; the OTA
+    // upload handler feeds it per chunk).
+    esp_task_wdt_config_t wc = {};
+    wc.timeout_ms = 20000;
+    wc.idle_core_mask = 0;
+    wc.trigger_panic = true;
+    esp_task_wdt_reconfigure(&wc);
+    enableLoopWDT();
+  }
   xTaskCreatePinnedToCore(healthTask, "health", 4096, nullptr, 1, nullptr, 0);
   LOG("open http://%s:%u\n", bleIp(), HTTP_PORT);
 }

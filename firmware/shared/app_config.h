@@ -29,22 +29,19 @@ struct Cfg {
   char pass[65];
   float emptyCm;
   float fullCm;
-  uint8_t lowPct;
-  uint8_t midPct;
-  uint8_t highPct;
-  uint8_t critPct;
-  uint8_t resetPct;
+  uint8_t critPct;   // alarm when the echo level reaches this % (95)
+  uint8_t resetPct;  // a muted alarm re-arms when the level falls below this %
   uint8_t levelSolid;
-  BeepPat low;
-  BeepPat mid;
-  BeepPat high;
-  BeepPat crit;
+  BeepPat crit;      // beep pattern of the 95% alarm
+  char apPass[65];   // hotspot password (redesign: configurable, default = old value)
 };
 
 static const uint8_t CFG_VER = 1;
 static const uint16_t HTTP_PORT = 5005;
 static const char TANK_SSID[] = "tank";
 static const char ALARM_SSID[] = "alarm";
+// Default hotspot password (and the tank hotspot password the alarm uses to join).
+// Changeable on the web page since 2026-12-14; this value is only the default.
 static const char LINK_PASS[] = "Krajay@27988";
 static const IPAddress TANK_AP_IP(192, 168, 4, 1);
 static const IPAddress ALARM_AP_IP(192, 168, 5, 1);
@@ -63,16 +60,41 @@ inline void cfgDefaults(Cfg& c) {
   // bottom), full 20 cm (level sensor). 20 cm maps to 100%, 90 cm to 0%.
   c.emptyCm = 90.0f;
   c.fullCm = 20.0f;
-  c.lowPct = 10;
-  c.midPct = 80;
-  c.highPct = 90;
   c.critPct = 95;
   c.resetPct = 50;
   c.levelSolid = 1;
-  c.low = {2, 300, 200, 2000, 5};
-  c.mid = {2, 400, 350, 350, 1};
-  c.high = {3, 400, 350, 350, 1};
   c.crit = {1, 4000, 1000, 1000, 0};
+  strncpy(c.apPass, LINK_PASS, sizeof(c.apPass) - 1);
+}
+
+// Tank geometry limits (redesign 2026-12-14). Tank is 100 cm deep, sensor on the lid.
+static const float GEO_EMPTY_MIN = 30.0f, GEO_EMPTY_MAX = 150.0f;
+static const float GEO_FULL_MIN = 10.0f, GEO_FULL_MAX = 60.0f;
+static const float GEO_SPAN_MIN = 30.0f;
+inline bool tankGeometryOk(float emptyCm, float fullCm, char* err, size_t errN) {
+  if (isnan(emptyCm) || isnan(fullCm) || emptyCm < GEO_EMPTY_MIN || emptyCm > GEO_EMPTY_MAX) {
+    if (err) snprintf(err, errN, "Empty cm must be 30 to 150");
+    return false;
+  }
+  if (fullCm < GEO_FULL_MIN || fullCm > GEO_FULL_MAX) {
+    if (err) snprintf(err, errN, "Full cm must be 10 to 60");
+    return false;
+  }
+  if (emptyCm - fullCm < GEO_SPAN_MIN) {
+    if (err) snprintf(err, errN, "Empty must be at least 30 cm below full");
+    return false;
+  }
+  return true;
+}
+
+inline bool apPassOk(const char* p) {
+  if (!p) return false;
+  const size_t n = strlen(p);
+  if (n < 8 || n > 63) return false;
+  for (size_t i = 0; i < n; i++) {
+    if ((unsigned char)p[i] < 32 || (unsigned char)p[i] > 126) return false;
+  }
+  return true;
 }
 
 inline void clampPat(BeepPat& p) {
@@ -100,22 +122,22 @@ inline void loadCfg(Cfg& c) {
   strncpy(c.pass, pass.c_str(), sizeof(c.pass) - 1);
   c.emptyCm = prefs.getFloat("empty", c.emptyCm);
   c.fullCm = prefs.getFloat("full", c.fullCm);
-  c.lowPct = prefs.getUChar("low", c.lowPct);
-  c.midPct = prefs.getUChar("mid", c.midPct);
-  c.highPct = prefs.getUChar("high", c.highPct);
   c.critPct = prefs.getUChar("crit", c.critPct);
   c.resetPct = prefs.getUChar("reset", c.resetPct);
   c.levelSolid = prefs.getUChar("lvl", 1);
   if (c.mode > MODE_AP) c.mode = MODE_NONE;
-  prefs.getBytes("plow", &c.low, sizeof(c.low));
-  prefs.getBytes("pmid", &c.mid, sizeof(c.mid));
-  prefs.getBytes("phigh", &c.high, sizeof(c.high));
   prefs.getBytes("pcrit", &c.crit, sizeof(c.crit));
+  String ap = prefs.getString("appass", "");
+  if (apPassOk(ap.c_str())) strncpy(c.apPass, ap.c_str(), sizeof(c.apPass) - 1);
   prefs.end();
-  clampPat(c.low);
-  clampPat(c.mid);
-  clampPat(c.high);
   clampPat(c.crit);
+  // Never run with values the page would refuse (NVS damage, old firmware).
+  if (!tankGeometryOk(c.emptyCm, c.fullCm, nullptr, 0)) {
+    c.emptyCm = 90.0f;
+    c.fullCm = 20.0f;
+  }
+  if (c.critPct < 50 || c.critPct > 100) c.critPct = 95;
+  if (c.resetPct < 1 || c.resetPct + 5 > c.critPct) c.resetPct = 50;
 }
 
 inline void saveCfg(const Cfg& c) {
@@ -127,16 +149,11 @@ inline void saveCfg(const Cfg& c) {
   prefs.putString("pass", c.pass);
   prefs.putFloat("empty", c.emptyCm);
   prefs.putFloat("full", c.fullCm);
-  prefs.putUChar("low", c.lowPct);
-  prefs.putUChar("mid", c.midPct);
-  prefs.putUChar("high", c.highPct);
   prefs.putUChar("crit", c.critPct);
   prefs.putUChar("reset", c.resetPct);
   prefs.putUChar("lvl", c.levelSolid);
-  prefs.putBytes("plow", &c.low, sizeof(c.low));
-  prefs.putBytes("pmid", &c.mid, sizeof(c.mid));
-  prefs.putBytes("phigh", &c.high, sizeof(c.high));
   prefs.putBytes("pcrit", &c.crit, sizeof(c.crit));
+  prefs.putString("appass", c.apPass);
   prefs.end();
 }
 
@@ -283,7 +300,7 @@ inline bool applyFields(Cfg& c, bool tank, Field* f, int n, char* err, size_t er
   if (next.mode == MODE_WIFI) {
     if (joinTank) {
       strncpy(next.ssid, TANK_SSID, sizeof(next.ssid) - 1);
-      strncpy(next.pass, LINK_PASS, sizeof(next.pass) - 1);
+      strncpy(next.pass, c.apPass, sizeof(next.pass) - 1);  // tank hotspot = same password as ours
     } else {
       const char* ssid = fieldGet(f, n, "ssid");
       const char* pass = fieldGet(f, n, "pass");
@@ -309,6 +326,16 @@ inline bool applyFields(Cfg& c, bool tank, Field* f, int n, char* err, size_t er
     }
   }
 
+  const char* apNew = fieldGet(f, n, "appass");
+  if (apNew && apNew[0]) {
+    if (!apPassOk(apNew)) {
+      snprintf(err, errN, "Hotspot password must be 8 to 63 normal characters");
+      return false;
+    }
+    strncpy(next.apPass, apNew, sizeof(next.apPass) - 1);
+    next.apPass[sizeof(next.apPass) - 1] = 0;
+  }
+
   if (tank) {
     float emptyCm = c.emptyCm;
     float fullCm = c.fullCm;
@@ -316,34 +343,22 @@ inline bool applyFields(Cfg& c, bool tank, Field* f, int n, char* err, size_t er
     const char* fullVal = fieldGet(f, n, "full");
     if (emptyVal) emptyCm = atof(emptyVal);
     if (fullVal) fullCm = atof(fullVal);
-    if (!(emptyCm > fullCm + 2.0f) || emptyCm > 600 || fullCm < 1) {
-      snprintf(err, errN, "Empty distance must be above the full distance");
-      return false;
-    }
-    int low = fieldInt(f, n, "low", c.lowPct);
-    int mid = fieldInt(f, n, "mid", c.midPct);
-    int high = fieldInt(f, n, "high", c.highPct);
+    if (!tankGeometryOk(emptyCm, fullCm, err, errN)) return false;
     int crit = fieldInt(f, n, "crit", c.critPct);
     int reset = fieldInt(f, n, "rb", c.resetPct);
-    if (low < 1 || mid < 2 || high < 3 || crit < 4 || crit > 100 || !(low < mid && mid < high && high < crit)) {
-      snprintf(err, errN, "Levels must rise: low, then 80, then 90, then 95");
+    if (crit < 50 || crit > 100) {
+      snprintf(err, errN, "Alarm level must be 50 to 100 percent");
       return false;
     }
-    if (reset < 1 || reset >= mid) {
-      snprintf(err, errN, "Auto reset must be below the 80 percent level");
+    if (reset < 1 || reset + 5 > crit) {
+      snprintf(err, errN, "Auto reset must be at least 5 below the alarm level");
       return false;
     }
     next.emptyCm = emptyCm;
     next.fullCm = fullCm;
-    next.lowPct = (uint8_t)low;
-    next.midPct = (uint8_t)mid;
-    next.highPct = (uint8_t)high;
     next.critPct = (uint8_t)crit;
     next.resetPct = (uint8_t)reset;
     next.levelSolid = 1;
-    readPatFields(f, n, "l", next.low);
-    readPatFields(f, n, "m", next.mid);
-    readPatFields(f, n, "h", next.high);
     readPatFields(f, n, "c", next.crit);
   }
 
@@ -429,25 +444,25 @@ inline void portalPageTo(Out& s, bool tank, const Cfg& c, const char* hotspotIp,
   s += htmlEscape(c.ssid);
   s += "'><br>Password <input name=pass type=password maxlength=64 placeholder='blank keeps old'></p>";
   s += "<p><button type=button onclick='scanWifi()'>Show Wi-Fi networks</button></p><div id=wifis></div>";
+  s += "<p>Hotspot password <input name=appass type=password maxlength=63 placeholder='blank keeps old'>";
+  s += tank ? " (the alarm uses the same one to join this hotspot)</p>" : " (also used to join the tank hotspot)</p>";
   if (tank) {
     s += "<p>Empty cm <input name=empty value='";
     s += String(c.emptyCm, 1);
     s += "'> Full cm <input name=full value='";
     s += String(c.fullCm, 1);
-    s += "'><br>Level sensor 1 holds a solid beep until touch mute.<br>Auto reset below <input name=rb value='";
+    s += "'> (100 cm tank, sensor on the lid: empty 90, full 20)<br>The alarm sounds ONLY when the echo level reaches the alarm % or the level sensor reads 1 (solid beep).";
+    s += "<br>After a touch mute the alarm re-arms when the level falls below <input name=rb value='";
     s += c.resetPct;
     s += "' size=3>%</p>";
-    s += "<table border=1 cellpadding=4><tr><th></th><th>%</th><th>beeps</th><th>on ms</th><th>gap</th><th>group</th><th>times 0=mute</th></tr>";
-    s += patRow("Low", "l", c.lowPct, "low", c.low);
-    s += patRow("Mid", "m", c.midPct, "mid", c.mid);
-    s += patRow("High", "h", c.highPct, "high", c.high);
-    s += patRow("Full", "c", c.critPct, "crit", c.crit);
+    s += "<table border=1 cellpadding=4><tr><th></th><th>%</th><th>beeps</th><th>on ms</th><th>gap</th><th>group</th><th>times 0=until mute</th></tr>";
+    s += patRow("Alarm", "c", c.critPct, "crit", c.crit);
     s += "</table>";
   }
   s += "<p><button type=submit>Save and reboot</button></p></form>";
   if (tank) {
     s += "<h3>Ultrasonic calibration</h3>";
-    s += "<p>Type how full the tank is right now. Calibration measures until the echo stays still, then moves empty and full by the same amount. The useful height does not change, and each centimetre keeps the same percent. No echo, or a jumping sensor, is rejected. The level sensor is not used here.</p>";
+    s += "<p>Type how full the tank is right now (useful %, 0 = 90 cm, 100 = 20 cm from the sensor). It uses the current filtered level (it must be steady), then moves empty and full by the same amount, at most 10 cm. Only below 90%, because the top of the tank is in the sensor's blind zone.</p>";
     s += "<form method=POST action=/calibrate>Empty cm <input name=cempty value='";
     s += String(c.emptyCm, 1);
     s += "'> Full cm <input name=cfull value='";
@@ -459,7 +474,7 @@ inline void portalPageTo(Out& s, bool tank, const Cfg& c, const char* hotspotIp,
     s += "<br><progress id=fwbar max=100 value=0 style='width:16em'></progress> <span id=fwmsg></span>";
   } else {
     s += "<h3>Output test</h3>";
-    s += "<p>These buttons hold the output for a wiring test. Follow alarm gives control back. A 2 second touch mutes the buzzer and the relay.</p>";
+    s += "<p>These buttons hold the output for a wiring test. Follow alarm gives control back. A 2 second touch mutes a sounding alarm (buzzer and relay); touch again to re-arm. A touch while nothing sounds does nothing.</p>";
     s += "<p>Buzzer is ";
     s += buzzMode == 1 ? "manual on" : buzzMode == 2 ? "manual off" : "following the alarm";
     s += "<br><form style='display:inline' method=POST action=/test><input type=hidden name=act value=buzzon><button>Buzzer on</button></form> ";

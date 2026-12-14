@@ -18,4 +18,4 @@ static const int PIN_LEVEL = 4;
 
 static const uint8_t TANK_ID = 1;
 
-static const uint32_t SEND_MS = 500;
+static const uint32_t SEND_MS = 1000;  // steady 1 s status rate

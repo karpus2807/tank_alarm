@@ -4,6 +4,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <ctype.h>
+#include <math.h>
 #include "protocol.h"
 
 // LAN MAC is the address programmed into the W5500. It is not the chip Wi-Fi MAC.
@@ -14,6 +15,11 @@ static const uint8_t TANK_MAC[6]       = {0x02, 0x54, 0x41, 0x4E, 0x4B, 0x01};
 static const uint8_t ALARM_MAC[6]      = {0x02, 0x41, 0x4C, 0x52, 0x4D, 0x01};
 static const uint8_t TANK_WIFI_MAC[6]  = {0x14, 0xC1, 0x9F, 0xC8, 0xE0, 0x58};
 static const uint8_t ALARM_WIFI_MAC[6] = {0x00, 0x70, 0x07, 0xE1, 0xBC, 0xD4};
+// Real hardware MACs of the tank board (redesign 2026-12-14). Since then the tank
+// sends its real MACs ("lan" = W5500/ETH, "wifi" = chip station MAC); the two
+// constants above stay accepted so older firmware still pairs.
+static const uint8_t TANK_ETH_REAL[6]  = {0x6E, 0xEE, 0x8F, 0x4B, 0x2E, 0xF9};
+static const uint8_t TANK_STA_REAL[6]  = {0x68, 0xEE, 0x8F, 0x4B, 0x2E, 0xF8};
 
 static const uint16_t GROUP_PORT = 5005;
 
@@ -65,7 +71,8 @@ inline bool jsonHasMac(const char* json, const uint8_t mac[6]) {
 }
 
 inline bool jsonFromTank(const char* json) {
-  return jsonHasMac(json, TANK_MAC) || jsonHasMac(json, TANK_WIFI_MAC);
+  return jsonHasMac(json, TANK_MAC) || jsonHasMac(json, TANK_WIFI_MAC) || jsonHasMac(json, TANK_ETH_REAL) ||
+         jsonHasMac(json, TANK_STA_REAL);
 }
 
 inline bool jsonFromAlarm(const char* json) {

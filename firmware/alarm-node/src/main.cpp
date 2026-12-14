@@ -12,6 +12,7 @@
 #include <EthernetUdp.h>
 #include <U8g2lib.h>
 #include <Preferences.h>
+#include <esp_task_wdt.h>
 #include "config.h"
 #include "app_config.h"
 #include "ble_name.h"
@@ -70,16 +71,11 @@ static void setMuted(bool on) {
 }
 static bool everConnected = false;
 // Firmware version, printed at boot.
-#define FW_VERSION "alarm-2026.12.14-wififix1"
-// When the tank reports ok:0 (unsteady or no echo) the alarm keeps the last zone
-// for SENSOR_HOLD_MS, so a wavy surface does not silence the 95% alarm or drop
-// the relay. After that it shows ERR and beeps a distinct sensor-fault pattern.
+#define FW_VERSION "alarm-2026.12.14-redesign1"
+// No valid level from the tank for SENSOR_HOLD_MS: the display shows ERR (no sound).
 static const uint32_t SENSOR_HOLD_MS = 15000;
 static bool sensorFaultActive = false;
 static uint32_t badSince = 0;
-// 4 very short beeps, then a pause of 8 s, repeated until mute. Different from the
-// level patterns (2, 3 or long beeps).
-static const BeepPat FAULT_PAT = {4, 60, 100, 8000, 0};
 static char ipBuf[16];
 static char modeIpBuf[16];
 
@@ -89,6 +85,7 @@ struct TankStatus {
   bool level = false;
   bool fresh = true;
   bool fault = false;
+  bool top = false;
   uint32_t lastRx = 0;
 };
 static TankStatus tank;
@@ -229,71 +226,82 @@ static bool parseStatus(const char* json) {
   tank.pct = pct < 0 ? NAN : pct;
   tank.cm = cm < 0 ? NAN : cm;
   const char* okp = strstr(json, "\"ok\":");
-  tank.fresh = okp ? atoi(okp + 5) != 0 : true;
+  tank.fresh = okp ? atoi(okp + 5) != 0 : true;  // display only ("settling"), never silences
   const char* fp = strstr(json, "\"fault\":");
   tank.fault = fp && atoi(fp + 8) != 0;
   const char* lp = strstr(json, "\"lvl\":");
   tank.level = lp && atoi(lp + 6) != 0;
-  if (tank.level) {
-    tank.pct = 100.0f;
-    tank.fresh = true;
-  }
+  const char* tp = strstr(json, "\"top\":");
+  tank.top = tp && atoi(tp + 6) != 0;
+  if (tank.level) tank.pct = 100.0f;
   tank.lastRx = millis();
-  remote.lowPct = (uint8_t)constrain(jsonUInt(json, "lo", remote.lowPct), 1, 100);
-  remote.midPct = (uint8_t)constrain(jsonUInt(json, "md", remote.midPct), 1, 100);
-  remote.highPct = (uint8_t)constrain(jsonUInt(json, "hi", remote.highPct), 1, 100);
-  remote.critPct = (uint8_t)constrain(jsonUInt(json, "cr", remote.critPct), 1, 100);
-  remote.resetPct = (uint8_t)constrain(jsonUInt(json, "rb", remote.resetPct), 1, 100);
+  remote.critPct = (uint8_t)constrain(jsonUInt(json, "cr", remote.critPct), 50, 100);
+  remote.resetPct = (uint8_t)constrain(jsonUInt(json, "rb", remote.resetPct), 1, 95);
   remote.levelSolid = (uint8_t)jsonUInt(json, "ls", remote.levelSolid) ? 1 : 0;
-  readPat(json, "lp", remote.low);
-  readPat(json, "mp", remote.mid);
-  readPat(json, "hp", remote.high);
   readPat(json, "cp", remote.crit);
   return true;
 }
 
-static int heldZone = 0;
+// ---- Alarm logic (redesign 2026-12-14, Ajay) ----
+// The alarm sounds ONLY when
+//   (a) the tank's echo level reaches remote.critPct (95%) and stays there ECHO_ON_MS, or
+//   (b) the tank's float level sensor reports 1 ("lvl":1).
+// Nothing else ever sounds: no low/mid/high zones, no sensor-fault beeps, no link-loss
+// beeps. ok:0 ("settling") no longer silences anything. The echo alarm clears when the
+// level is below critPct - 2 (or the data is invalid) for ECHO_OFF_MS.
+// Mute: touch 2 s (or the app) mutes a SOUNDING alarm; a muted alarm re-arms when the
+// level falls from >= resetPct to below it (unchanged), or by touching again.
+static const uint32_t LINK_MS = 25000;
+static const uint32_t ECHO_ON_MS = 5000;
+static const uint32_t ECHO_OFF_MS = 10000;
+static bool echoAlarm = false;
+static uint32_t echoAboveSince = 0;
+static uint32_t echoBelowSince = 0;
+static int lastZone = 0;
 
+// 0 = quiet, 4 = echo level >= critPct, 5 = level sensor 1
 static int updateZone() {
-  if (tank.level) {
-    heldZone = 5;
-    return heldZone;
+  const uint32_t now = millis();
+  const bool linkedNow = tank.lastRx && now - tank.lastRx < LINK_MS;
+  if (!linkedNow) {
+    echoAlarm = false;
+    echoAboveSince = echoBelowSince = 0;
+    sensorFaultActive = false;
+    badSince = 0;
+    return 0;
   }
-  if (heldZone == 5) heldZone = 0;
-  const bool linkedNow = tank.lastRx && millis() - tank.lastRx < 25000;
-  if (!tank.fresh || tank.fault || isnan(tank.pct)) {
-    // Bad data: keep the last zone for a while instead of going silent.
-    const uint32_t t = millis();
-    if (!badSince) badSince = t;
-    if (!linkedNow || (uint32_t)(t - badSince) >= SENSOR_HOLD_MS) {
-      if (!sensorFaultActive && linkedNow) Serial.println("SENSOR fault: tank data bad, holding stopped");
-      sensorFaultActive = linkedNow;  // link loss is shown by the disconnected screen
-      heldZone = 0;
+  const bool valid = !tank.fault && !isnan(tank.pct);
+  if (!valid) {
+    if (!badSince) badSince = now;
+    if (!sensorFaultActive && now - badSince >= SENSOR_HOLD_MS) {
+      sensorFaultActive = true;
+      Serial.println("tank sensor: no valid level (shown as ERR, no sound)");
     }
-    return heldZone;
+  } else {
+    badSince = 0;
+    sensorFaultActive = false;
   }
-  badSince = 0;
-  sensorFaultActive = false;
-  const float pct = tank.pct;
-  int raw = 0;
-  if (pct >= remote.critPct) raw = 4;
-  else if (pct >= remote.highPct) raw = 3;
-  else if (pct >= remote.midPct) raw = 2;
-  else if (pct <= remote.lowPct + 1.0f && pct >= remote.lowPct - 1.0f) raw = 1;
-  if (raw >= heldZone) heldZone = raw;
-  else if (heldZone == 4 && pct < remote.critPct - 2) heldZone = raw;
-  else if (heldZone == 3 && pct < remote.highPct - 2) heldZone = raw;
-  else if (heldZone == 2 && pct < remote.midPct - 2) heldZone = raw;
-  else if (heldZone == 1 && (pct > remote.lowPct + 3 || pct < remote.lowPct - 3)) heldZone = 0;
-  return heldZone;
-}
-
-static const BeepPat* zonePat(int zone) {
-  if (zone == 1) return &remote.low;
-  if (zone == 2) return &remote.mid;
-  if (zone == 3) return &remote.high;
-  if (zone == 4) return &remote.crit;
-  return nullptr;
+  const bool above = valid && tank.pct >= remote.critPct;
+  const bool below = !valid || tank.pct < remote.critPct - 2;
+  if (above) {
+    echoBelowSince = 0;
+    if (!echoAboveSince) echoAboveSince = now;
+    if (!echoAlarm && now - echoAboveSince >= ECHO_ON_MS) {
+      echoAlarm = true;
+      Serial.printf("ALARM: level %.1f%% >= %u%%\n", tank.pct, (unsigned)remote.critPct);
+    }
+  } else {
+    echoAboveSince = 0;
+    if (below) {
+      if (!echoBelowSince) echoBelowSince = now;
+      if (echoAlarm && now - echoBelowSince >= ECHO_OFF_MS) {
+        echoAlarm = false;
+        Serial.println("echo alarm cleared");
+      }
+    }
+  }
+  if (tank.level) return 5;
+  return echoAlarm ? 4 : 0;
 }
 
 static uint32_t groupLen(const BeepPat& p) {
@@ -346,25 +354,22 @@ static uint32_t zoneStart = 0;
 
 static bool alarmSound(uint32_t now, bool* busy) {
   const int zone = updateZone();
-  const int mark = (zone == 0 && sensorFaultActive) ? 6 : zone;  // 6 = sensor fault
-  if (mark != zoneMark) {
-    zoneMark = mark;
+  if (zone != zoneMark) {
+    zoneMark = zone;
     zoneStart = now;
   }
   if (busy) *busy = false;
-  if (zone == 5) {
+  if (zone == 5 && remote.levelSolid) {
     if (busy) *busy = true;
-    return true;
+    return true;  // level sensor: solid tone until mute
   }
-  if (mark == 6) return patternSound(FAULT_PAT, now - zoneStart, busy);
-  const BeepPat* p = zonePat(zone);
-  if (!p) return false;
-  return patternSound(*p, now - zoneStart, busy);
+  if (zone == 4 || zone == 5) return patternSound(remote.crit, now - zoneStart, busy);
+  return false;
 }
 
 static void apStart() {
   WiFi.softAPConfig(ALARM_AP_IP, ALARM_AP_IP, AP_MASK);
-  if (!WiFi.softAP(ALARM_SSID, LINK_PASS, AP_CHANNEL, 0, 4)) Serial.println("softAP failed");
+  if (!WiFi.softAP(ALARM_SSID, cfg.apPass, AP_CHANNEL, 0, 4)) Serial.println("softAP failed");
   ipToBuf(ALARM_AP_IP, ipBuf, sizeof(ipBuf));
   Serial.printf("hotspot %s %s\n", ALARM_SSID, ipBuf);
 }
@@ -508,38 +513,6 @@ static void serviceSta() {
   }
 }
 
-static void serviceEth() {
-  if (cfg.mode != MODE_LAN) return;
-  if (ethReady) {
-    Ethernet.maintain();
-    return;
-  }
-  const uint32_t now = millis();
-  if (!ethHw) {
-    if (now < 2000) return;
-    startEthHw();
-    ethHw = true;
-    dhcpStart = now;
-    dhcpTry = now;
-    Serial.println("LAN DHCP");
-  }
-  if (now < dhcpTry) return;
-  if (now - dhcpStart < 30000) {
-    if (Ethernet.begin(const_cast<uint8_t*>(ALARM_MAC), 400, 200)) {
-      UdpEth.begin(GROUP_PORT);
-      ethHttp.begin();
-      ethReady = true;
-      Serial.printf("LAN %s\n", Ethernet.localIP().toString().c_str());
-    } else dhcpTry = millis() + 8000;
-    return;
-  }
-  Ethernet.begin(const_cast<uint8_t*>(ALARM_MAC), FALLBACK_ALARM_IP, FALLBACK_DNS, FALLBACK_GATEWAY, FALLBACK_SUBNET);
-  UdpEth.begin(GROUP_PORT);
-  ethHttp.begin();
-  ethReady = true;
-  Serial.printf("LAN static %s\n", Ethernet.localIP().toString().c_str());
-}
-
 static String statusJson() {
   chosenIps();
   const bool linked = tank.lastRx && millis() - tank.lastRx < 25000;
@@ -569,6 +542,14 @@ static String statusJson() {
   s += relayOut ? "1" : "0";
   s += ",\"fault\":";
   s += sensorFaultActive ? "1" : "0";
+  s += ",\"alarm\":";
+  s += lastZone == 5 ? "2" : lastZone == 4 ? "1" : "0";  // 0 quiet, 1 echo >= cr, 2 level sensor
+  s += ",\"top\":";
+  s += tank.top ? "1" : "0";
+  s += ",\"cr\":";
+  s += String((unsigned)remote.critPct);
+  s += ",\"rb\":";
+  s += String((unsigned)remote.resetPct);
   s += ",\"fw\":\"" FW_VERSION "\"";
   // Identity for the Android app (finds the board by MAC, whatever IP it got).
   // Same values the UDP hello already sends: "mac" = chip Wi-Fi MAC, "lan" = W5500, "wifi" = ALARM_WIFI_MAC.
@@ -609,14 +590,80 @@ static char httpBuf[2048];
 static uint16_t httpLen = 0;
 
 static void ethWrite(const String& body, const char* type, int code) {
+  const char* why = code == 200 ? "OK" : code == 404 ? "Not Found" : code == 500 ? "Internal Server Error" : "Bad Request";
   ethClient.printf("HTTP/1.1 %d %s\r\nContent-Type: %s\r\nContent-Length: %u\r\nConnection: close\r\nAccess-Control-Allow-Origin: *\r\n\r\n",
-                   code, code == 200 ? "OK" : "Bad Request", type, (unsigned)body.length());
+                   code, why, type, (unsigned)body.length());
   ethClient.print(body);
   ethClient.stop();
   httpLen = 0;
 }
 
 static String alarmPage(const char* err);
+
+static bool ethStaticMode = false;
+static uint32_t ethStaticSince = 0;
+
+static void ethSockets() {
+  UdpEth.begin(GROUP_PORT);
+  ethHttp.begin();
+  if (ethClient) ethClient.stop();
+  httpLen = 0;
+}
+
+// LAN (redesign): DHCP first; no lease in 30 s = static 192.168.50.51, and from there
+// DHCP is asked again every 2 minutes (the old code stayed static for good). A failed
+// lease renewal starts DHCP again instead of keeping a dead address.
+static void serviceEth() {
+  if (cfg.mode != MODE_LAN) return;
+  const uint32_t now = millis();
+  if (ethReady) {
+    if (!ethStaticMode) {
+      const int mt = Ethernet.maintain();  // 1 = renew failed, 3 = rebind failed
+      if (mt == 1 || mt == 3) {
+        Serial.println("LAN lease lost, DHCP again");
+        ethReady = false;
+        dhcpStart = now;
+        dhcpTry = now;
+      }
+    } else if (now - ethStaticSince >= 120000) {
+      ethStaticSince = now;
+      Serial.println("LAN: asking DHCP again");
+      if (Ethernet.begin(const_cast<uint8_t*>(ALARM_MAC), 4000, 1000)) {
+        ethStaticMode = false;
+        Serial.printf("LAN %s\n", Ethernet.localIP().toString().c_str());
+      } else {
+        Ethernet.begin(const_cast<uint8_t*>(ALARM_MAC), FALLBACK_ALARM_IP, FALLBACK_DNS, FALLBACK_GATEWAY, FALLBACK_SUBNET);
+      }
+      ethSockets();
+    }
+    return;
+  }
+  if (!ethHw) {
+    if (now < 2000) return;
+    startEthHw();
+    ethHw = true;
+    dhcpStart = now;
+    dhcpTry = now;
+    Serial.println("LAN DHCP");
+  }
+  if (now < dhcpTry) return;
+  if (now - dhcpStart < 30000) {
+    if (Ethernet.begin(const_cast<uint8_t*>(ALARM_MAC), 400, 200)) {
+      ethSockets();
+      ethReady = true;
+      ethStaticMode = false;
+      Serial.printf("LAN %s\n", Ethernet.localIP().toString().c_str());
+    } else dhcpTry = millis() + 8000;
+    return;
+  }
+  Ethernet.begin(const_cast<uint8_t*>(ALARM_MAC), FALLBACK_ALARM_IP, FALLBACK_DNS, FALLBACK_GATEWAY, FALLBACK_SUBNET);
+  ethSockets();
+  ethReady = true;
+  ethStaticMode = true;
+  ethStaticSince = now;
+  Serial.printf("LAN static %s (DHCP again in 2 min)\n", Ethernet.localIP().toString().c_str());
+}
+
 
 static void handleSave() {
   lastHit = millis();
@@ -724,6 +771,7 @@ static void handleUpdateUpload() {
     }
     otaOk = true;
   } else if (up.status == UPLOAD_FILE_WRITE) {
+    esp_task_wdt_reset();  // the whole upload runs inside one handleClient() call
     if (!otaOk) return;
     if (Update.write(up.buf, up.currentSize) != up.currentSize) {
       otaOk = false;
@@ -757,11 +805,15 @@ static String alarmPage(const char* err) {
   return portalPage(false, cfg, ipBuf, modeIpBuf, err ? err : "", buzzMode, relayMode, relayHigh);
 }
 
+// Mute only a sounding alarm (a mute while all is quiet would silence the next real
+// alarm until the level fell below the reset %). Unmute (= alarm reset) any time.
 static void applyMute(const char* value) {
   if (!value || !value[0]) return;
-  if (!strcmp(value, "1") || !strcmp(value, "mute")) setMuted(true);
-  else if (!strcmp(value, "0") || !strcmp(value, "unmute")) setMuted(false);
-  else if (!strcmp(value, "toggle")) setMuted(!muted);
+  const bool want = (!strcmp(value, "1") || !strcmp(value, "mute")) ? true
+                    : (!strcmp(value, "0") || !strcmp(value, "unmute")) ? false
+                    : !strcmp(value, "toggle") ? !muted : muted;
+  if (want && !muted && lastZone == 0) return;
+  setMuted(want);
 }
 
 static void applyTest(const char* act) {
@@ -821,6 +873,8 @@ static char ethMark[80];
 static int ethMarkN = 0;
 static uint8_t ethHold[256];
 static int ethHoldN = 0;
+static uint32_t ethOtaAt = 0;    // last OTA data (stall timeout)
+static uint32_t ethClientAt = 0; // request start (idle client timeout)
 
 static int findBytes(const uint8_t* b, int n, const char* pat) {
   int m = strlen(pat);
@@ -906,7 +960,16 @@ static void serviceEthOta() {
   uint8_t buf[256];
   int got = 0;
   while (ethClient.available() && got < (int)sizeof(buf)) buf[got++] = (uint8_t)ethClient.read();
-  if (got > 0) ethOtaFeed(buf, got);
+  if (got > 0) {
+    ethOtaAt = millis();
+    ethOtaFeed(buf, got);
+  } else if (millis() - ethOtaAt > 20000) {
+    Serial.println("LAN OTA stalled 20 s: aborted");
+    Update.abort();
+    ethOta = false;
+    ethClient.stop();
+    httpLen = 0;
+  }
 }
 
 static bool ethStartOta(const char* headers, const uint8_t* already, int alreadyN, int contentLength) {
@@ -927,6 +990,7 @@ static bool ethStartOta(const char* headers, const uint8_t* already, int already
   }
   ethOtaOk = Update.begin(UPDATE_SIZE_UNKNOWN);
   ethOta = true;
+  ethOtaAt = millis();
   ethOtaFile = bpos == nullptr;
   ethOtaLeft = contentLength;
   ethHoldN = 0;
@@ -951,12 +1015,17 @@ static void serviceEthHttp() {
     if (!next) return;
     ethClient = next;
     httpLen = 0;
+    ethClientAt = millis();
   }
   while (ethClient.available() && httpLen < sizeof(httpBuf) - 1) httpBuf[httpLen++] = (char)ethClient.read();
   httpBuf[httpLen] = 0;
   char* headEnd = strstr(httpBuf, "\r\n\r\n");
   if (!headEnd) {
     if (httpLen >= sizeof(httpBuf) - 1) ethWrite("too big", "text/plain", 400);
+    else if (millis() - ethClientAt > 5000) {  // idle or half request: free the only slot
+      ethClient.stop();
+      httpLen = 0;
+    }
     return;
   }
   int bodyAt = (int)(headEnd - httpBuf) + 4;
@@ -980,7 +1049,13 @@ static void serviceEthHttp() {
     ethWrite("too big", "text/plain", 400);
     return;
   }
-  if ((int)httpLen < bodyAt + need) return;
+  if ((int)httpLen < bodyAt + need) {
+    if (millis() - ethClientAt > 5000) {
+      ethClient.stop();
+      httpLen = 0;
+    }
+    return;
+  }
   httpBuf[bodyAt + need] = 0;
   const bool startScan = strstr(httpBuf, "start=1") != nullptr;
   if (!strcmp(method, "GET") && !strcmp(path, "/")) {
@@ -1017,7 +1092,7 @@ static void serviceEthHttp() {
       armReboot();
     }
   } else {
-    ethWrite("not found", "text/plain", 400);
+    ethWrite("not found", "text/plain", 404);
   }
   httpLen = 0;
 }
@@ -1121,7 +1196,17 @@ void setup() {
   drawIpScreen();
   Serial.printf("boot %s\n", FW_VERSION);
   Serial.printf("open http://%s:%u\n", bleIp(), HTTP_PORT);
-  Serial.println("touch GPIO33: hold 2s = mute or alarm reset");
+  Serial.println("touch GPIO33: hold 2s = mute a sounding alarm / alarm reset");
+  {
+    // Task watchdog on loop(): 15 s. Nothing in loop blocks that long (LAN DHCP retry
+    // <= 5 s); the OTA upload handler feeds it per chunk.
+    esp_task_wdt_config_t wc = {};
+    wc.timeout_ms = 15000;
+    wc.idle_core_mask = 0;
+    wc.trigger_panic = true;
+    esp_task_wdt_reconfigure(&wc);
+    enableLoopWDT();
+  }
 }
 
 void loop() {
@@ -1152,6 +1237,7 @@ void loop() {
   }
 
   const int zone = updateZone();
+  lastZone = zone;
   static bool held = false;
   static bool acted = false;
   static uint32_t downAt = 0;
@@ -1167,13 +1253,20 @@ void loop() {
   }
   if (held && !acted && (uint32_t)(now - downAt) >= 2000 && (uint32_t)(now - lastHigh) < 500) {
     acted = true;
-    setMuted(!muted);
-    Serial.println(muted ? "mute" : "alarm reset");
+    if (muted) {
+      setMuted(false);
+      Serial.println("alarm reset (touch)");
+    } else if (zone > 0) {
+      setMuted(true);
+      Serial.println("mute (touch)");
+    } else {
+      Serial.println("touch: nothing sounding, ignored");
+    }
   }
   if (held && (uint32_t)(now - lastHigh) >= 500) held = false;
-  // Auto-reset the mute only on good data: a false low reading from an unsteady
-  // sensor (ok:0 or fault) must not re-arm the alarm.
-  const bool goodData = tank.fresh && !tank.fault && !isnan(tank.pct);
+  // Auto-reset (kept): a muted alarm re-arms when the level falls from >= resetPct to
+  // below it, on valid data only (no fault, a real value).
+  const bool goodData = !tank.fault && !isnan(tank.pct);
   if (goodData && !tank.level && !isnan(prevPct) && prevPct >= remote.resetPct && tank.pct < remote.resetPct && muted) {
     muted = false;
     Serial.println("auto reset");
@@ -1183,7 +1276,7 @@ void loop() {
   const uint32_t rxNow = millis();
   uint32_t age = 0xFFFFFFFFu;
   if (tank.lastRx) age = (rxNow >= tank.lastRx) ? rxNow - tank.lastRx : 0;
-  const bool linked = age <= 25000;
+  const bool linked = age <= LINK_MS;
   static uint32_t unlinkAt = 0;
   if (linked) unlinkAt = 0;
   else if (everConnected && unlinkAt == 0) unlinkAt = rxNow;
@@ -1192,7 +1285,7 @@ void loop() {
   bool busy = false;
   const bool tone = alarmSound(now, &busy);
   bool wantBuzz = linked && tone;
-  bool wantRelay = linked && zone >= 4;
+  bool wantRelay = linked && zone > 0;
   if (buzzMode == 1) wantBuzz = true;
   else if (buzzMode == 2 || muted) wantBuzz = false;
   if (relayMode == 1) wantRelay = true;
