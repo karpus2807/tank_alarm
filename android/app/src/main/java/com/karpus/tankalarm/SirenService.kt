@@ -164,7 +164,7 @@ class SirenService : Service() {
             NotificationCompat.Builder(this, CHANNEL_OFFLINE)
                 .setSmallIcon(android.R.drawable.stat_notify_error)
                 .setContentTitle("Alarm node not reachable")
-                .setContentText("No reply from the alarm for 30 s. The phone siren cannot follow it.")
+                .setContentText("Not reachable")
                 .setContentIntent(open)
                 .setOnlyAlertOnce(true)
                 .build(),
@@ -185,7 +185,7 @@ class SirenService : Service() {
         return NotificationCompat.Builder(this, CHANNEL)
             .setSmallIcon(android.R.drawable.stat_sys_warning)
             .setContentTitle(if (alarming) "Tank full" else "Tank alarm")
-            .setContentText(if (alarming) "Relay is on. Siren is sounding." else "Watching the alarm.")
+            .setContentText(if (alarming) "Siren on" else "")
             .setContentIntent(open)
             .setOngoing(true)
             .setOnlyAlertOnce(true)

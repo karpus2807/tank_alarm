@@ -65,9 +65,8 @@ fun DashboardScreen(api: DeviceApi = remember { DeviceApi() }) {
     val prefs = remember { context.getSharedPreferences("links", Context.MODE_PRIVATE) }
     var tankUrl by remember { mutableStateOf(prefs.getString("tank", "http://192.168.0.104:5005")!!) }
     var alarmUrl by remember { mutableStateOf(prefs.getString("alarm", "http://192.168.5.1:5005")!!) }
-    var tank by remember { mutableStateOf(Readout(null, "waiting")) }
-    var alarm by remember { mutableStateOf(Readout(null, "waiting")) }
-    var hunt by remember { mutableStateOf("") }
+    var tank by remember { mutableStateOf(Readout(null, null)) }
+    var alarm by remember { mutableStateOf(Readout(null, null)) }
     var tankHit by remember { mutableStateOf<Hit?>(null) }
     var alarmHit by remember { mutableStateOf<Hit?>(null) }
     var searchTick by remember { mutableStateOf(0) }
@@ -96,7 +95,6 @@ fun DashboardScreen(api: DeviceApi = remember { DeviceApi() }) {
     LaunchedEffect(alarmUrl) { prefs.edit().putString("alarm", alarmUrl).apply() }
     LaunchedEffect(searchTick) {
         if (searchTick == 0) return@LaunchedEffect
-        hunt = "looking"
         val hits = finder.find()
         Log.d("Dashboard", "search result: " + hits.joinToString { it.role + "@" + it.url + " reachable=" + it.reachable })
         hits.forEach { hit ->
@@ -108,7 +106,6 @@ fun DashboardScreen(api: DeviceApi = remember { DeviceApi() }) {
                 alarmHit = hit
             }
         }
-        hunt = if (hits.isEmpty()) "not found yet" else ""
     }
     LaunchedEffect(Unit) {
         delay(2500)
@@ -129,7 +126,7 @@ fun DashboardScreen(api: DeviceApi = remember { DeviceApi() }) {
             alarmMisses = if (alarm.status == null || alarm.error != null) alarmMisses + 1 else 0
             // A device that stopped answering may have been given a new IP: look for it by MAC again.
             val now = System.currentTimeMillis()
-            if ((tankMisses >= 5 || alarmMisses >= 5) && hunt != "looking" && now - lastAuto > 45_000L) {
+            if ((tankMisses >= 5 || alarmMisses >= 5) && now - lastAuto > 45_000L) {
                 lastAuto = now
                 searchTick += 1
             }
@@ -271,7 +268,6 @@ fun DashboardScreen(api: DeviceApi = remember { DeviceApi() }) {
                         Button(onClick = { searchTick += 1 }) { Text("Find both devices") }
                     }
                 }
-                if (!bothLive && hunt.isNotBlank()) Text(hunt, color = Color(0xFF37515C))
                 if (side == Side.Tank) {
                     OutlinedTextField(tankUrl, { tankUrl = it }, label = { Text("Tank address") }, modifier = Modifier.fillMaxWidth(), singleLine = true)
                     DeviceDetails("Tank", "tank", tankUrl, tank.status, tankHit)

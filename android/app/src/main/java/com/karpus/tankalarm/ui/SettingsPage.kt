@@ -47,31 +47,29 @@ fun SettingsPage(api: DeviceApi, tankSide: Boolean, url: String) {
     var form by remember(tankSide, url) { mutableStateOf<PortalForm?>(null) }
     var pass by remember(tankSide, url) { mutableStateOf("") }
     var joinTank by remember(tankSide, url) { mutableStateOf(false) }
-    var note by remember(tankSide, url) { mutableStateOf("reading settings") }
+    var note by remember(tankSide, url) { mutableStateOf("") }
     var busy by remember { mutableStateOf(false) }
     var confirmReset by remember { mutableStateOf(false) }
     var networks by remember { mutableStateOf<List<Pair<String, Int>>>(emptyList()) }
     var nowLevel by remember(tankSide, url) { mutableStateOf("") }
     val pickFirmware = rememberLauncherForActivityResult(ActivityResultContracts.GetContent()) { uri ->
-        if (uri != null) scope.launch { flash(context, api, url, uri) { note = it; busy = it == "flashing" } }
+        if (uri != null) scope.launch { flash(context, api, url, uri) { note = shortResult(it); busy = it == "flashing" } }
     }
 
     LaunchedEffect(tankSide, url) {
-        note = "reading settings"
         form = runCatching { withContext(Dispatchers.IO) { parsePortal(api.page(url)) } }
-            .onFailure { note = it.message ?: "no settings" }
+            .onFailure { note = "No reply" }
             .getOrNull()
         if (form != null) note = ""
     }
 
     val current = form
     if (current == null) {
-        Text(note.ifBlank { "reading settings" })
+        if (note.isNotBlank()) Text(note)
         return
     }
 
     Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-        Text(if (current.tank) "Tank settings" else "Alarm settings", fontWeight = FontWeight.Bold)
         if (note.isNotBlank()) Text(note)
         Text("Link")
         val modes = if (current.tank) listOf("wifi" to "Home Wi-Fi", "lan" to "LAN", "ap" to "Hotspot") else listOf("lan" to "LAN", "wifi" to "Wi-Fi")
@@ -92,7 +90,6 @@ fun SettingsPage(api: DeviceApi, tankSide: Boolean, url: String) {
             pass,
             { pass = it },
             label = { Text("Password") },
-            placeholder = { Text("blank keeps old") },
             modifier = Modifier.fillMaxWidth(),
             singleLine = true,
             visualTransformation = PasswordVisualTransformation(),
@@ -100,9 +97,8 @@ fun SettingsPage(api: DeviceApi, tankSide: Boolean, url: String) {
         Button(onClick = {
             scope.launch {
                 busy = true
-                note = "scanning"
                 networks = scan(api, url)
-                note = if (networks.isEmpty()) "no network found" else ""
+                note = if (networks.isEmpty()) "No networks found" else ""
                 busy = false
             }
         }, enabled = !busy) { Text("Show Wi-Fi networks") }
@@ -119,39 +115,36 @@ fun SettingsPage(api: DeviceApi, tankSide: Boolean, url: String) {
             }
             NumberField("Auto reset below %", current.reset, Modifier.fillMaxWidth()) { form = current.copy(reset = it) }
             Text("Beeps", fontWeight = FontWeight.Bold)
-            Text("Times 0 keeps going until mute.")
-            Text("The alarm sounds only at this % or when the level sensor is wet.")
             BeepEditor("Alarm", current.fullAlarm) { form = current.copy(fullAlarm = it) }
             Text("Ultrasonic calibration", fontWeight = FontWeight.Bold)
             NumberField("Current water %", nowLevel, Modifier.fillMaxWidth()) { nowLevel = it }
             Button(onClick = {
                 scope.launch {
                     busy = true
-                    note = runAction { api.calibrate(url, mapOf("cempty" to current.empty, "cfull" to current.full, "cnow" to nowLevel)) }
+                    note = shortResult(runAction { api.calibrate(url, mapOf("cempty" to current.empty, "cfull" to current.full, "cnow" to nowLevel)) })
                     busy = false
                 }
             }, enabled = !busy) { Text("Calibrate") }
         } else {
             Text("Output test", fontWeight = FontWeight.Bold)
-            Text("A 2 second touch still mutes the buzzer and the relay.")
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                OutlinedButton(onClick = { scope.launch { note = runAction { api.test(url, "buzzon") } } }, enabled = !busy) { Text("Buzzer on") }
-                OutlinedButton(onClick = { scope.launch { note = runAction { api.test(url, "buzzoff") } } }, enabled = !busy) { Text("Buzzer off") }
+                OutlinedButton(onClick = { scope.launch { note = shortResult(runAction { api.test(url, "buzzon") }) } }, enabled = !busy) { Text("Buzzer on") }
+                OutlinedButton(onClick = { scope.launch { note = shortResult(runAction { api.test(url, "buzzoff") }) } }, enabled = !busy) { Text("Buzzer off") }
             }
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                OutlinedButton(onClick = { scope.launch { note = runAction { api.test(url, "relayon") } } }, enabled = !busy) { Text("Relay on") }
-                OutlinedButton(onClick = { scope.launch { note = runAction { api.test(url, "relayoff") } } }, enabled = !busy) { Text("Relay off") }
+                OutlinedButton(onClick = { scope.launch { note = shortResult(runAction { api.test(url, "relayon") }) } }, enabled = !busy) { Text("Relay on") }
+                OutlinedButton(onClick = { scope.launch { note = shortResult(runAction { api.test(url, "relayoff") }) } }, enabled = !busy) { Text("Relay off") }
             }
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                OutlinedButton(onClick = { scope.launch { note = runAction { api.test(url, "rlyhigh") } } }, enabled = !busy) { Text("Active HIGH") }
-                OutlinedButton(onClick = { scope.launch { note = runAction { api.test(url, "rlylow") } } }, enabled = !busy) { Text("Active LOW") }
+                OutlinedButton(onClick = { scope.launch { note = shortResult(runAction { api.test(url, "rlyhigh") }) } }, enabled = !busy) { Text("Active HIGH") }
+                OutlinedButton(onClick = { scope.launch { note = shortResult(runAction { api.test(url, "rlylow") }) } }, enabled = !busy) { Text("Active LOW") }
             }
-            OutlinedButton(onClick = { scope.launch { note = runAction { api.test(url, "auto") } } }, enabled = !busy) { Text("Follow alarm") }
+            OutlinedButton(onClick = { scope.launch { note = shortResult(runAction { api.test(url, "auto") }) } }, enabled = !busy) { Text("Follow alarm") }
         }
         Button(onClick = {
             scope.launch {
                 busy = true
-                note = runAction { api.save(url, current.saveFields(pass, joinTank)) }
+                note = shortResult(runAction { api.save(url, current.saveFields(pass, joinTank)) })
                 busy = false
             }
         }, enabled = !busy) { Text("Save and reboot") }
@@ -164,13 +157,12 @@ fun SettingsPage(api: DeviceApi, tankSide: Boolean, url: String) {
         AlertDialog(
             onDismissRequest = { confirmReset = false },
             title = { Text("Factory reset") },
-            text = { Text("This clears saved settings and reboots to the hotspot.") },
             confirmButton = {
                 TextButton(onClick = {
                     confirmReset = false
                     scope.launch {
                         busy = true
-                        note = runAction { api.reset(url) }
+                        note = shortResult(runAction { api.reset(url) })
                         busy = false
                     }
                 }) { Text("Reset") }
@@ -229,6 +221,16 @@ private suspend fun scan(api: DeviceApi, url: String): List<Pair<String, Int>> =
         }
     }
     found ?: emptyList()
+}
+
+// Action results: success is silent, a failure is one short line.
+private fun shortResult(result: String): String {
+    val t = result.trim()
+    val ok = t.equals("ok", true) || t.startsWith("Saved", true) || t.startsWith("Reset", true) ||
+        t.startsWith("Calibrated", true) || t.startsWith("Calibration saved", true) || (t.startsWith("Echo", true) && t.contains("span"))
+    if (ok) return ""
+    if (t.equals("flashing", true)) return ""
+    return t.lineSequence().firstOrNull().orEmpty().take(80)
 }
 
 private suspend fun runAction(block: () -> String): String = withContext(Dispatchers.IO) {

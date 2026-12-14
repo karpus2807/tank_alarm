@@ -38,7 +38,7 @@ fun ReadingsPage(tankSide: Boolean, status: DeviceStatus?, error: String?) {
                         .padding(horizontal = 10.dp, vertical = 4.dp),
                 ) {
                     Text(
-                        error ?: "live",
+                        error?.let { "offline" } ?: "live",
                         color = if (error == null) Color(0xFF1B7A3A) else Color(0xFFB71C1C),
                         style = MaterialTheme.typography.labelMedium,
                     )

@@ -33,7 +33,7 @@ fun DeviceDetails(name: String, role: String, url: String, status: DeviceStatus?
         hit == null -> "saved address"
         !hit.reachable -> "${hit.source}, MAC match"
         hit.confirmed -> "${hit.source}, MAC match"
-        else -> "${hit.source}, role only (no MAC in HTTP status)"
+        else -> "${hit.source}"
     }
     val rows = listOfNotNull(
         "Address used" to ip,
@@ -42,9 +42,6 @@ fun DeviceDetails(name: String, role: String, url: String, status: DeviceStatus?
         status?.mode?.takeIf { it.isNotBlank() }?.let { "Mode" to it },
         macText?.let { "MAC" to it },
         "Found by" to found,
-        if (status?.mode == "udp-only" || hit?.reachable == false) {
-            "Note" to "HTTP is not reachable from this network (the board is probably in another subnet, e.g. 192.168.50.x because DHCP failed). Readings come from its UDP broadcasts."
-        } else null,
         (status?.fw ?: hit?.fw)?.let { "Firmware" to it },
         (status?.rssi ?: hit?.rssi)?.let { "Wi-Fi signal" to "$it dBm" },
     )
@@ -59,10 +56,6 @@ fun DeviceDetails(name: String, role: String, url: String, status: DeviceStatus?
                     Text(label, color = Color(0xFF37515C), fontSize = 13.sp, modifier = Modifier.weight(0.4f))
                     Text(value, color = Color(0xFF102027), fontSize = 13.sp, modifier = Modifier.weight(0.6f))
                 }
-            }
-            Text("Looks for these MACs", color = Color(0xFF37515C), fontSize = 12.sp, fontWeight = FontWeight.Bold)
-            KnownMacs.forRole(role).forEach { e ->
-                Text("${KnownMacs.pretty(e.hex)}  ${e.what}", color = Color(0xFF37515C), fontSize = 11.sp)
             }
         }
     }
