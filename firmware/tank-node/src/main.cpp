@@ -32,7 +32,7 @@
 // after the batch: NewPing ping_median, collect-K-valid median, two-agree, median+EMA,
 // jump reject, 1D Kalman. Per-ping and per-output share near 22 cm and 26-28 cm in /api/lab.
 // Static RAM only (about 0.1 KB more than fix8). Normal ranging unchanged.
-#define FW_VERSION "tank-2026.12.14-redesign1"
+#define FW_VERSION "tank-2026.12.14-redesign3"
 
 // Raw ping debug lines (every ping). Off by default. Turn on at runtime with
 // the console command "DEBUG 1" (USB or UART0) and off with "DEBUG 0".
@@ -666,10 +666,11 @@ static bool netUp() {
 }
 
 static uint32_t lastPingAt = 0;  // sensor loop heartbeat
+static uint32_t lastEchoAt = 0;  // last ping with any echo (health: the sensor answers)
 
 static bool healthNow(uint32_t now) {
   const bool httpOk = (selfOkAt && now - selfOkAt < 30000) || (httpOkAt && now - httpOkAt < 30000);
-  const bool sensorLoop = labMode || (lastPingAt && now - lastPingAt < 5000);
+  const bool sensorLoop = labMode || (lastPingAt && now - lastPingAt < 5000 && lastEchoAt && now - lastEchoAt < 30000);
   return netUp() && httpOk && sensorLoop && ESP.getFreeHeap() >= HEALTH_FREE_MIN &&
          ESP.getMaxAllocHeap() >= HEALTH_BLOCK_MIN;
 }
@@ -2072,7 +2073,9 @@ static float echoUsToCm(unsigned long us) {
 // rings longer). Every ping goes to the level tracker (level_filter.h); once a second
 // the tracker clusters the last 20 s of pings and follows the water. See that file.
 static const uint32_t PING_GAP_MS = 200;
-static const unsigned long PING_TIMEOUT_US = 9000;  // 155 cm; the tank is 100 cm deep
+// pulseIn timeout covers the JSN-SR04T start delay (burst + processing, several ms)
+// plus the echo itself; 9 ms was too short (no echo at all). Same as the old firmware.
+static const unsigned long PING_TIMEOUT_US = 25000;
 static const float SENSOR_MIN_CM = 25.5f;           // JSN-SR04T blind zone (~25 cm)
 static const float TOP_RELEASE_CM = 27.0f;
 
@@ -2088,6 +2091,7 @@ static float pingCm() {
   rawCm = cm;
   pingCount++;
   lastPingAt = millis();
+  if (!isnan(cm)) lastEchoAt = lastPingAt;
   return cm;
 }
 

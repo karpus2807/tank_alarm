@@ -39,7 +39,8 @@ struct Params {
   float maxRateCmPerMin = 4.0f;   // fastest real level change, for jump acceptance
   float slewCmPerMin = 30.0f;     // hard limit on how fast the output may move
   uint32_t windowMs = 20000;      // ping history used for clustering
-  uint8_t minSharePct = 15;       // strong cluster: share of valid pings in the window
+  uint8_t minSharePct = 6;        // strong cluster: share of valid pings in the window
+                                  // (live tank 14 Dec: the real 46 cm echo is only 4..35% of pings)
   uint8_t minCount = 4;           // strong cluster: at least this many pings
   uint8_t supportCount = 2;       // pings near the track needed to keep following it
   uint32_t minJumpMs = 30000;     // a jump never happens faster than this
@@ -178,6 +179,7 @@ class Tracker {
     if (init_ && best >= 0) {
       const int far = farthestStrong();
       if (far >= 0 && c_[far].med > level_ + p.trackWin) {
+        farSeen_ = now;
         if (farSince_ == 0 || isnan(farCm_) || fabsf(c_[far].med - farCm_) > p.clusterGap) {
           farSince_ = now;
           farCm_ = c_[far].med;
@@ -189,7 +191,7 @@ class Tracker {
           farSince_ = 0;
           farCm_ = NAN;
         }
-      } else {
+      } else if (farSince_ && now - farSeen_ > 15000) {  // short dips in its share are OK
         farSince_ = 0;
         farCm_ = NAN;
       }
@@ -233,6 +235,7 @@ class Tracker {
   uint32_t candSince_ = 0;
   float candCm_ = NAN;
   uint32_t farSince_ = 0;
+  uint32_t farSeen_ = 0;
   float farCm_ = NAN;
   uint32_t initSince_ = 0;
   float initCm_ = NAN;
