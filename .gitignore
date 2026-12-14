@@ -1,3 +1,6 @@
 .venv/
 **/.pio/
 *.png
+
+# Local lab runs, logs and built firmware (attached to GitHub releases instead)
+release/
