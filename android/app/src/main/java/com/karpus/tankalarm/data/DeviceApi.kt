@@ -54,6 +54,9 @@ class DeviceApi {
             relayOut = whole("out"),
             emptyCm = num("empty")?.takeUnless { it <= 0 },
             fullCm = num("full")?.takeUnless { it <= 0 },
+            mac = json.optString("mac").ifBlank { null },
+            fw = json.optString("fw").ifBlank { null },
+            rssi = whole("rssi")?.takeIf { it < 0 },
         )
     }
 

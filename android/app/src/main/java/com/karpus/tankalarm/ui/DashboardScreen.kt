@@ -3,6 +3,7 @@ package com.karpus.tankalarm.ui
 import android.Manifest
 import android.content.Context
 import android.os.Build
+import android.util.Log
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
@@ -46,6 +47,9 @@ import androidx.compose.ui.unit.sp
 import com.karpus.tankalarm.SirenService
 import com.karpus.tankalarm.data.DeviceApi
 import com.karpus.tankalarm.data.DeviceFinder
+import com.karpus.tankalarm.data.DeviceFinder.Hit
+import com.karpus.tankalarm.data.UdpLive
+import com.karpus.tankalarm.data.toStatus
 import com.karpus.tankalarm.data.DeviceStatus
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
@@ -64,6 +68,8 @@ fun DashboardScreen(api: DeviceApi = remember { DeviceApi() }) {
     var tank by remember { mutableStateOf(Readout(null, "waiting")) }
     var alarm by remember { mutableStateOf(Readout(null, "waiting")) }
     var hunt by remember { mutableStateOf("") }
+    var tankHit by remember { mutableStateOf<Hit?>(null) }
+    var alarmHit by remember { mutableStateOf<Hit?>(null) }
     var searchTick by remember { mutableStateOf(0) }
     var page by remember { mutableStateOf(Page.Home) }
     var side by remember { mutableStateOf(Side.Tank) }
@@ -76,6 +82,7 @@ fun DashboardScreen(api: DeviceApi = remember { DeviceApi() }) {
     val readout = if (side == Side.Tank) tank else alarm
 
     LaunchedEffect(Unit) {
+        UdpLive.start(context)
         if (Build.VERSION.SDK_INT >= 33) askNotify.launch(Manifest.permission.POST_NOTIFICATIONS)
     }
     LaunchedEffect(alarm.status?.muted) {
@@ -91,8 +98,15 @@ fun DashboardScreen(api: DeviceApi = remember { DeviceApi() }) {
         if (searchTick == 0) return@LaunchedEffect
         hunt = "looking"
         val hits = finder.find()
+        Log.d("Dashboard", "search result: " + hits.joinToString { it.role + "@" + it.url + " reachable=" + it.reachable })
         hits.forEach { hit ->
-            if (hit.role == "tank") tankUrl = hit.url else alarmUrl = hit.url
+            if (hit.role == "tank") {
+                tankUrl = hit.url
+                tankHit = hit
+            } else {
+                alarmUrl = hit.url
+                alarmHit = hit
+            }
         }
         hunt = if (hits.isEmpty()) "not found yet" else ""
     }
@@ -101,9 +115,24 @@ fun DashboardScreen(api: DeviceApi = remember { DeviceApi() }) {
         if (tank.status == null || alarm.status == null) searchTick += 1
     }
     LaunchedEffect(tankUrl, alarmUrl) {
+        var tankMisses = 0
+        var alarmMisses = 0
+        var lastAuto = 0L
         while (true) {
-            tank = keep(tank, read(api, tankUrl))
-            alarm = keep(alarm, read(api, alarmUrl))
+            tank = keep(tank, readOrUdp(api, tankUrl, "tank"))
+            alarm = keep(alarm, readOrUdp(api, alarmUrl, "alarm"))
+            // Heard by UDP but HTTP is out of reach: follow the IP the board announces.
+            tank.status?.takeIf { it.mode == "udp-only" && it.ip.isNotBlank() }?.let {
+                if (!tankUrl.contains(it.ip)) tankUrl = "http://${it.ip}:5005"
+            }
+            tankMisses = if (tank.status == null || tank.error != null) tankMisses + 1 else 0
+            alarmMisses = if (alarm.status == null || alarm.error != null) alarmMisses + 1 else 0
+            // A device that stopped answering may have been given a new IP: look for it by MAC again.
+            val now = System.currentTimeMillis()
+            if ((tankMisses >= 5 || alarmMisses >= 5) && hunt != "looking" && now - lastAuto > 45_000L) {
+                lastAuto = now
+                searchTick += 1
+            }
             delay(2000)
         }
     }
@@ -179,15 +208,8 @@ fun DashboardScreen(api: DeviceApi = remember { DeviceApi() }) {
                                 color = Color.White,
                                 fontWeight = FontWeight.Bold,
                             )
-                            val totalPct = tank.status?.let { status ->
-                                val empty = status.emptyCm
-                                val distance = status.cm
-                                if (empty != null && distance != null && empty > 0) {
-                                    ((empty - distance) / empty * 100.0).coerceIn(0.0, 100.0)
-                                } else {
-                                    null
-                                }
-                            }
+                            // Original formula; falls back to empty = 90 cm for UDP-only status.
+                            val totalPct = tank.status?.let { status -> totalPercent(status) }
                             Text(
                                 totalPct?.let { "total ${it.toInt()}%" } ?: "total --",
                                 color = Color(0xFFB0BEC5),
@@ -252,8 +274,10 @@ fun DashboardScreen(api: DeviceApi = remember { DeviceApi() }) {
                 if (!bothLive && hunt.isNotBlank()) Text(hunt, color = Color(0xFF37515C))
                 if (side == Side.Tank) {
                     OutlinedTextField(tankUrl, { tankUrl = it }, label = { Text("Tank address") }, modifier = Modifier.fillMaxWidth(), singleLine = true)
+                    DeviceDetails("Tank", "tank", tankUrl, tank.status, tankHit)
                 } else {
                     OutlinedTextField(alarmUrl, { alarmUrl = it }, label = { Text("Alarm address") }, modifier = Modifier.fillMaxWidth(), singleLine = true)
+                    DeviceDetails("Alarm", "alarm", alarmUrl, alarm.status, alarmHit)
                 }
             }
             Page.Readings -> ReadingsPage(side == Side.Tank, readout.status, readout.error)
@@ -262,12 +286,31 @@ fun DashboardScreen(api: DeviceApi = remember { DeviceApi() }) {
     }
 }
 
+/**
+ * "total" percentage: the original app formula, unchanged in meaning.
+ * ((empty - distance) / empty) x 100, with the firmware default empty = 90 cm when the
+ * source has no "empty" (the UDP packet does not carry it, which made this show "total --").
+ */
+private fun totalPercent(status: DeviceStatus): Double? {
+    val empty = status.emptyCm ?: 90.0
+    val distance = status.cm ?: return null
+    if (!(empty > 0)) return null
+    return ((empty - distance) / empty * 100.0).coerceIn(0.0, 100.0)
+}
+
 private data class Readout(val status: DeviceStatus?, val error: String?)
 
 private fun keep(previous: Readout, next: Readout): Readout {
     if (next.status != null) return next
     val dropped = next.error?.contains("end of stream", ignoreCase = true) == true
     return if (dropped && previous.status != null) previous else next
+}
+
+private suspend fun readOrUdp(api: DeviceApi, url: String, role: String): Readout {
+    val http = read(api, url)
+    if (http.status != null) return http
+    val live = UdpLive.recent(role, 8_000L).firstNotNullOfOrNull { it.toStatus() } ?: return http
+    return Readout(live, null)
 }
 
 private suspend fun read(api: DeviceApi, url: String): Readout = withContext(Dispatchers.IO) {

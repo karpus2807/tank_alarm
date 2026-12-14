@@ -15,6 +15,7 @@ import android.os.IBinder
 import android.os.PowerManager
 import androidx.core.app.NotificationCompat
 import com.karpus.tankalarm.data.DeviceApi
+import com.karpus.tankalarm.data.DeviceFinder
 import com.karpus.tankalarm.data.DeviceStatus
 import com.karpus.tankalarm.ui.alarmRelay
 import kotlinx.coroutines.CoroutineScope
@@ -56,11 +57,23 @@ class SirenService : Service() {
 
     private suspend fun watch() {
         val api = DeviceApi()
+        val finder = DeviceFinder(applicationContext)
+        var misses = 0
+        var lastFind = 0L
         while (currentCoroutineContext().isActive) {
             val prefs = getSharedPreferences(PREFS, MODE_PRIVATE)
             val url = prefs.getString("alarm", "http://192.168.5.1:5005").orEmpty()
             val hold = prefs.getInt(HOLD, -1)
             val status = runCatching { api.status(url) }.getOrNull()
+            misses = if (status == null) misses + 1 else 0
+            // The alarm may have been given a new IP: find it again by MAC and save it for the app too.
+            if (misses >= 8 && System.currentTimeMillis() - lastFind > 60_000L) {
+                lastFind = System.currentTimeMillis()
+                misses = 0
+                runCatching { finder.find() }.getOrNull()?.forEach { hit ->
+                    prefs.edit().putString(hit.role, hit.url).apply()
+                }
+            }
             if (status != null && (hold == 0 || hold == 1) && status.muted == hold) {
                 prefs.edit().remove(HOLD).apply()
             }

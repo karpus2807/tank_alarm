@@ -4,6 +4,7 @@
 #include <WiFi.h>
 #include <WiFiUdp.h>
 #include <WebServer.h>
+#include <DNSServer.h>
 #include <Update.h>
 #include <BLEDevice.h>
 #include <Wire.h>
@@ -30,6 +31,28 @@ static bool staUp = false;
 static uint32_t dhcpStart = 0;
 static uint32_t dhcpTry = 0;
 static uint32_t staTry = 0;
+// --- Wi-Fi link supervision (wifi-fix 2026-12-14) ---------------------------------
+// STA_NONE       no home Wi-Fi configured (or LAN mode): hotspot only.
+// STA_CONNECTING station-only attempt, hard timeout. The hotspot is OFF during the
+//                attempt so the single radio never has to serve two channels.
+// STA_UP         joined the router: hotspot + station together (the hotspot follows
+//                the router channel, which is stable).
+// STA_FALLBACK   attempt failed or link lost: hotspot ONLY (fixed channel, captive
+//                DNS, port-80 redirect) and a periodic retry of the saved Wi-Fi.
+enum StaState : uint8_t { STA_NONE, STA_CONNECTING, STA_UP, STA_FALLBACK };
+static StaState staState = STA_NONE;
+static uint32_t staStateAt = 0;
+static uint32_t staLostAt = 0;
+static uint32_t apCheckAt = 0;
+static uint32_t lastHit = 0;  // last time somebody used the config page
+static const uint32_t STA_CONNECT_TIMEOUT_MS = 20000;
+static const uint32_t STA_LOST_GRACE_MS = 15000;
+static const uint32_t STA_RETRY_MS = 180000;       // fallback -> try saved Wi-Fi again
+static const uint32_t STA_USER_IDLE_MS = 600000;   // do not interrupt a user for this long
+static const uint8_t AP_CHANNEL = 6;
+static DNSServer dns;
+static bool dnsOn = false;
+static WebServer portal80(80);
 static uint32_t rebootAt = 0;
 static bool otaOk = false;
 static bool muted = false;
@@ -47,7 +70,7 @@ static void setMuted(bool on) {
 }
 static bool everConnected = false;
 // Firmware version, printed at boot.
-#define FW_VERSION "alarm-2026.12.05-fix1"
+#define FW_VERSION "alarm-2026.12.14-wififix1"
 // When the tank reports ok:0 (unsteady or no echo) the alarm keeps the last zone
 // for SENSOR_HOLD_MS, so a wavy surface does not silence the 95% alarm or drop
 // the relay. After that it shows ERR and beeps a distinct sensor-fault pattern.
@@ -99,7 +122,8 @@ static void drawIpScreen() {
   u8g2.setFontDirection(0);
   u8g2.drawStr(0, 14, modeName(cfg.mode));
   u8g2.drawStr(0, 32, bleIp());
-  u8g2.drawStr(0, 52, "port 5005");
+  if (cfg.mode == MODE_WIFI && staState != STA_UP) u8g2.drawStr(0, 52, staState == STA_CONNECTING ? "joining wifi..." : "no wifi: AP alarm");
+  else u8g2.drawStr(0, 52, "port 5005");
   u8g2.sendBuffer();
 }
 
@@ -338,25 +362,84 @@ static bool alarmSound(uint32_t now, bool* busy) {
   return patternSound(*p, now - zoneStart, busy);
 }
 
+static void apStart() {
+  WiFi.softAPConfig(ALARM_AP_IP, ALARM_AP_IP, AP_MASK);
+  if (!WiFi.softAP(ALARM_SSID, LINK_PASS, AP_CHANNEL, 0, 4)) Serial.println("softAP failed");
+  ipToBuf(ALARM_AP_IP, ipBuf, sizeof(ipBuf));
+  Serial.printf("hotspot %s %s\n", ALARM_SSID, ipBuf);
+}
+
+static bool apIsUp() {
+  return (WiFi.getMode() & WIFI_MODE_AP) && WiFi.softAPIP() == ALARM_AP_IP;
+}
+
+// Captive DNS only while the hotspot is the device's only way in.
+static void captiveSet(bool on) {
+  if (on && !dnsOn) {
+    dns.start(53, "*", ALARM_AP_IP);
+    dnsOn = true;
+  } else if (!on && dnsOn) {
+    dns.stop();
+    dnsOn = false;
+  }
+}
+
+static void staBegin() {
+  // Station only: no softAP while we try, so the radio is not split across two channels.
+  captiveSet(false);
+  WiFi.disconnect(false, false);
+  WiFi.mode(WIFI_STA);
+  WiFi.setAutoReconnect(false);
+  WiFi.begin(cfg.ssid, cfg.pass);
+  WiFi.setAutoReconnect(false);
+  staState = STA_CONNECTING;
+  staStateAt = millis();
+  staTry = staStateAt;
+  staUp = false;
+  Serial.printf("wifi -> %s (timeout %lus)\n", cfg.ssid, (unsigned long)(STA_CONNECT_TIMEOUT_MS / 1000));
+}
+
+static void staFallback() {
+  Serial.printf("wifi failed (status %d): hotspot only, retry in %lus\n", (int)WiFi.status(),
+                (unsigned long)(STA_RETRY_MS / 1000));
+  WiFi.disconnect(false, false);
+  WiFi.mode(WIFI_AP);
+  apStart();
+  captiveSet(true);
+  staState = STA_FALLBACK;
+  staStateAt = millis();
+  staUp = false;
+}
+
 static void startRadio() {
   WiFi.persistent(false);
   WiFi.setSleep(false);
   WiFi.setHostname("alarm");
   const bool sta = cfg.mode == MODE_WIFI && cfg.ssid[0];
-  WiFi.mode(WIFI_AP_STA);
-  WiFi.softAPConfig(ALARM_AP_IP, ALARM_AP_IP, AP_MASK);
-  WiFi.softAP(ALARM_SSID, LINK_PASS, 6);
+  if (sta) {
+    staBegin();
+  } else {
+    WiFi.mode(WIFI_AP);
+    apStart();
+    captiveSet(true);
+    staState = STA_NONE;
+  }
   if (!wifiUdp) {
     UdpWifi.begin(GROUP_PORT);
     wifiUdp = true;
   }
-  if (sta) {
-    WiFi.begin(cfg.ssid, cfg.pass);
-    staTry = millis();
-    Serial.printf("wifi -> %s\n", cfg.ssid);
-  }
   ipToBuf(ALARM_AP_IP, ipBuf, sizeof(ipBuf));
-  Serial.printf("hotspot %s %s\n", ALARM_SSID, ipBuf);
+}
+
+static void startPortal80() {
+  portal80.onNotFound([]() {
+    // Captive-portal probes and a plain http://192.168.5.1 both land on the real page.
+    IPAddress me = portal80.client().localIP();
+    String to = String("http://") + me.toString() + ":" + String(HTTP_PORT) + "/";
+    portal80.sendHeader("Location", to, true);
+    portal80.send(302, "text/plain", "");
+  });
+  portal80.begin();
 }
 
 static void startEthHw() {
@@ -372,19 +455,57 @@ static void startEthHw() {
 }
 
 static void serviceSta() {
-  if (cfg.mode != MODE_WIFI || !cfg.ssid[0]) return;
-  if (WiFi.status() == WL_CONNECTED) {
-    if (!staUp) {
-      staUp = true;
-      Serial.printf("wifi ip %s\n", WiFi.localIP().toString().c_str());
+  const uint32_t now = millis();
+  // Self-heal the hotspot whenever it should be up (not during a station-only attempt).
+  if (staState != STA_CONNECTING && now - apCheckAt >= 10000) {
+    apCheckAt = now;
+    if (!apIsUp()) {
+      Serial.println("hotspot down, restarting");
+      if (staState == STA_UP) WiFi.mode(WIFI_AP_STA);
+      else WiFi.mode(WIFI_AP);
+      apStart();
     }
-    return;
   }
-  staUp = false;
-  if (WiFi.status() == WL_IDLE_STATUS) return;
-  if (millis() - staTry < 20000) return;
-  staTry = millis();
-  WiFi.reconnect();
+  if (cfg.mode != MODE_WIFI || !cfg.ssid[0]) return;
+  switch (staState) {
+    case STA_CONNECTING:
+      if (WiFi.status() == WL_CONNECTED && WiFi.localIP()[0]) {
+        staUp = true;
+        staLostAt = 0;
+        staState = STA_UP;
+        staStateAt = now;
+        Serial.printf("wifi ip %s\n", WiFi.localIP().toString().c_str());
+        WiFi.setAutoReconnect(true);  // ride out short router blips while connected
+        WiFi.mode(WIFI_AP_STA);       // hotspot comes back, on the router's channel
+        apStart();
+      } else if (now - staStateAt >= STA_CONNECT_TIMEOUT_MS) {
+        staFallback();
+      }
+      break;
+    case STA_UP:
+      if (WiFi.status() == WL_CONNECTED) {
+        staUp = true;
+        staLostAt = 0;
+      } else {
+        staUp = false;
+        if (!staLostAt) staLostAt = now;
+        else if (now - staLostAt >= STA_LOST_GRACE_MS) {
+          Serial.println("wifi lost, new attempt");
+          staBegin();
+        }
+      }
+      break;
+    case STA_FALLBACK:
+      if (now - staStateAt >= STA_RETRY_MS) {
+        // Do not pull the hotspot from under somebody who is configuring the device.
+        const bool userBusy = WiFi.softAPgetStationNum() > 0 && (now - lastHit) < STA_USER_IDLE_MS;
+        if (userBusy) staStateAt = now - STA_RETRY_MS + 30000;  // look again in 30 s
+        else staBegin();
+      }
+      break;
+    default:
+      break;
+  }
 }
 
 static void serviceEth() {
@@ -449,6 +570,31 @@ static String statusJson() {
   s += ",\"fault\":";
   s += sensorFaultActive ? "1" : "0";
   s += ",\"fw\":\"" FW_VERSION "\"";
+  // Identity for the Android app (finds the board by MAC, whatever IP it got).
+  // Same values the UDP hello already sends: "mac" = chip Wi-Fi MAC, "lan" = W5500, "wifi" = ALARM_WIFI_MAC.
+  {
+    uint8_t sta[6], ap[6];
+    esp_read_mac(sta, ESP_MAC_WIFI_STA);
+    esp_read_mac(ap, ESP_MAC_WIFI_SOFTAP);
+    char a[13], b[13], c[13], d[13];
+    macToHex(sta, a);
+    macToHex(ALARM_MAC, b);
+    macToHex(ALARM_WIFI_MAC, c);
+    macToHex(ap, d);
+    s += ",\"mac\":\"";
+    s += a;
+    s += "\",\"lan\":\"";
+    s += b;
+    s += "\",\"wifi\":\"";
+    s += c;
+    s += "\",\"apmac\":\"";
+    s += d;
+    s += "\"";
+    if (cfg.mode == MODE_WIFI && WiFi.status() == WL_CONNECTED) {
+      s += ",\"rssi\":";
+      s += WiFi.RSSI();
+    }
+  }
   s += "}";
   return s;
 }
@@ -473,6 +619,7 @@ static void ethWrite(const String& body, const char* type, int code) {
 static String alarmPage(const char* err);
 
 static void handleSave() {
+  lastHit = millis();
   Field fields[40];
   memset(fields, 0, sizeof(fields));
   int n = 0;
@@ -637,10 +784,12 @@ static void applyTest(const char* act) {
 
 static void startHttp() {
   server.on("/", HTTP_GET, []() {
+    lastHit = millis();
     chosenIps();
     server.send(200, "text/html", alarmPage(""));
   });
   server.on("/test", HTTP_POST, []() {
+    lastHit = millis();
     applyTest(server.hasArg("act") ? server.arg("act").c_str() : "");
     server.send(200, "text/html", alarmPage(""));
   });
@@ -650,6 +799,7 @@ static void startHttp() {
   });
   server.on("/api/status", HTTP_GET, []() { server.send(200, "application/json", statusJson()); });
   server.on("/api/wifi", HTTP_GET, []() {
+    lastHit = millis();
     server.send(200, "application/json", wifiListJson(server.hasArg("start")));
   });
   server.on("/save", HTTP_POST, handleSave);
@@ -967,6 +1117,7 @@ void setup() {
   u8g2.begin();
   startRadio();
   startHttp();
+  startPortal80();
   drawIpScreen();
   Serial.printf("boot %s\n", FW_VERSION);
   Serial.printf("open http://%s:%u\n", bleIp(), HTTP_PORT);
@@ -990,6 +1141,8 @@ void loop() {
   serviceSta();
   serviceEth();
   server.handleClient();
+  portal80.handleClient();
+  if (dnsOn) dns.processNextRequest();
   serviceEthHttp();
   pollUdp(true);
   pollUdp(false);

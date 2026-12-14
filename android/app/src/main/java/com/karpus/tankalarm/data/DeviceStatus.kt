@@ -20,4 +20,7 @@ data class DeviceStatus(
     val relayOut: Int? = null,
     val emptyCm: Double? = null,
     val fullCm: Double? = null,
+    val mac: String? = null,
+    val fw: String? = null,
+    val rssi: Int? = null,
 )
